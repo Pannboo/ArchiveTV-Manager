@@ -13,13 +13,13 @@ from datetime import timedelta
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from .catalogue import IPTV_TYPES, is_known, title_key, upsert_record
 from .config import settings
 from .db import session_scope, utcnow
 from .enums import Eligibility, PlaybackType, ReviewStatus, RuleKind
-from .models import DiscoveryRule, MediaItem, MediaSource, PlaybackSource
+from .models import AppSetting, AuditLog, DiscoveryRule, MediaItem, MediaSource, PlaybackSource
 from .providers import MediaRecord, ProviderError, QuotaExhausted, get_provider
 from .quota import record_error, record_success
 from .validator import validate_source
@@ -334,6 +334,53 @@ async def refresh_item(item_id: int) -> bool:
     with session_scope() as s:
         upsert_record(s, rec)
     return True
+
+
+REGROUP_KEY = "_archive_regrouped"
+REGROUP_VERSION = "2"  # bump when Archive file grouping changes
+
+
+async def regroup_archive() -> dict:
+    """Re-read Archive items that were split into several catalogue items
+    (one per encoding) and fold the copies together (catalogue.merge_split_copies).
+    Only records already in the catalogue are touched; nothing new is added."""
+    with session_scope() as s:
+        parents = s.scalars(
+            select(MediaSource.parent_external_id)
+            .where(MediaSource.provider == "archive", MediaSource.parent_external_id.is_not(None))
+            .group_by(MediaSource.parent_external_id)
+            .having(func.count() > 1)
+        ).all()
+        before = s.scalar(select(func.count()).select_from(AuditLog).where(AuditLog.action == "merged_duplicate"))
+    provider = get_provider("archive")
+    checked = 0
+    for parent in parents:
+        try:
+            recs = await provider.get_item_records(parent)
+        except ProviderError as e:
+            log.warning("regroup %s: %s", parent, e)
+            continue
+        checked += 1
+        with session_scope() as s:
+            known = s.scalars(select(MediaSource).where(MediaSource.provider == "archive", MediaSource.parent_external_id == parent)).all()
+            ids = {src.external_id for src in known}
+            files = {f for src in known for f in (src.raw or {}).get("files") or []}
+            for rec in recs:
+                if rec.external_id in ids or files & set((rec.raw or {}).get("files") or []):
+                    upsert_record(s, rec)
+    with session_scope() as s:
+        after = s.scalar(select(func.count()).select_from(AuditLog).where(AuditLog.action == "merged_duplicate"))
+        row = s.get(AppSetting, REGROUP_KEY) or AppSetting(key=REGROUP_KEY, value="")
+        row.value = REGROUP_VERSION
+        s.add(row)
+    log.info("regrouped %d Archive items, merged %d duplicate copies", checked, after - before)
+    return {"checked": checked, "merged": after - before}
+
+
+def regroup_due() -> bool:
+    with session_scope() as s:
+        row = s.get(AppSetting, REGROUP_KEY)
+        return not row or row.value != REGROUP_VERSION
 
 
 async def notify(message: str) -> None:

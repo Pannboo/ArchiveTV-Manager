@@ -70,3 +70,45 @@ def test_rule_preferences_rerank_sources():
     apply_preferences(rec2, {"preferred_height": "720"})
     assert min(rec2.playback, key=lambda o: o.priority).url == "hi"
     assert rec.playback[3].priority == 200  # embed options untouched
+
+
+def test_archive_encodings_of_one_video_are_one_record():
+    from archivetv.providers.archive import records_from_metadata
+
+    data = {
+        "metadata": {"identifier": "FLIP_FROG-FIDDLESTICKS", "title": "Flip the Frog - Fiddlesticks"},
+        "files": [
+            {"name": f"flip_frog-fiddlesticks_{enc}.{ext}", "format": fmt, "length": "372"}
+            for enc, ext, fmt in [("256k", "mp4", "h.264"), ("64k", "mp4", "h.264"), ("vcd", "mpg", "MPEG1"), ("dvd", "mpg", "MPEG2")]
+        ] + [{"name": "twinkle, twinkle.mp4", "format": "h.264"}, {"name": "twinkle twinkle.divx", "format": "DivX"}],
+    }
+    recs = records_from_metadata(data)
+    assert sorted(r.external_id.split("/", 1)[1] for r in recs) == ["flip_frog-fiddlesticks", "twinkle twinkle"]
+    flip = next(r for r in recs if "flip" in r.external_id)
+    assert len([p for p in flip.playback if p.playback_type == PlaybackType.DIRECT_URL]) == 4
+
+
+def test_items_split_per_encoding_are_folded_on_refresh(session):
+    from archivetv.enums import ReviewStatus
+
+    s = session
+    old = []
+    for enc in ("256k", "vcd", "dvd"):
+        r = _rec(f"FLIP/flip_{enc}", "Flip", f"https://archive.org/download/FLIP/flip_{enc}.mp4", duration=372.0)
+        r.parent_external_id, r.raw = "FLIP", {"files": [f"flip_{enc}.mp4"]}
+        item, _ = upsert_record(s, r)
+        item.review_status = ReviewStatus.PENDING_REVIEW
+        old.append(item)
+    old[1].review_status = ReviewStatus.APPROVED  # the one already on air wins
+    s.commit()
+
+    merged = _rec("FLIP/flip", "Flip", "https://archive.org/download/FLIP/flip_256k.mp4", duration=372.0)
+    merged.parent_external_id, merged.raw = "FLIP", {"files": ["flip_256k.mp4", "flip_vcd.mp4", "flip_dvd.mp4"]}
+    item, created = upsert_record(s, merged)
+    s.commit()
+    assert not created and item.id == old[1].id
+    assert item.source.external_id == "FLIP/flip" and item.duplicate_of_id is None
+    for other in (old[0], old[2]):
+        s.refresh(other)
+        assert other.review_status == ReviewStatus.REJECTED and other.duplicate_of_id == item.id
+    assert s.query(MediaSource).filter(MediaSource.parent_external_id == "FLIP").count() == 3  # history kept

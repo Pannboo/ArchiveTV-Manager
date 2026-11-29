@@ -177,9 +177,56 @@ def find_duplicate(s: Session, item: MediaItem) -> tuple[MediaItem, str] | None:
     return None
 
 
+_STATUS_RANK = {ReviewStatus.APPROVED: 0, ReviewStatus.PENDING_REVIEW: 1, ReviewStatus.VALIDATING: 2, ReviewStatus.DISCOVERED: 3}
+
+
+def merge_split_copies(s: Session, rec: MediaRecord) -> MediaSource | None:
+    """Fold catalogue items that hold *parts of* this record back into one.
+
+    Older imports could split one video into an item per encoding
+    (``film_256k``, ``film_vcd``...). When a record now covers files those
+    items were built from, the best of them (approved first, then oldest)
+    takes over the record's id and the unreviewed rest are rejected as merged.
+    Approved copies are only flagged, so nothing on air changes.
+    """
+    files = set((rec.raw or {}).get("files") or [])
+    if not files or not rec.parent_external_id:
+        return None
+    siblings = s.scalars(
+        select(MediaSource).where(
+            MediaSource.provider == rec.provider,
+            MediaSource.parent_external_id == rec.parent_external_id,
+            MediaSource.external_id != rec.external_id,
+        )
+    ).all()
+    parts = [src for src in siblings if src.item is not None and files & set((src.raw or {}).get("files") or [])]
+    if not parts:
+        return None
+    parts.sort(key=lambda src: (_STATUS_RANK.get(src.item.review_status, 9), src.id))
+    keeper, rest = parts[0], parts[1:]
+    keeper.external_id = rec.external_id
+    keep = keeper.item
+    if keep.duplicate_of_id in {src.item.id for src in rest}:
+        keep.duplicate_of_id = None
+        keep.flags = [f for f in keep.flags or [] if not f.startswith("Possible duplicate of")]
+    for src in rest:
+        item = src.item
+        item.duplicate_of_id = keep.id
+        if item.review_status in (ReviewStatus.APPROVED, ReviewStatus.REJECTED):
+            continue
+        _audit(s, item, "merged_duplicate", item.review_status, ReviewStatus.REJECTED,
+               note=f"same video as #{keep.id} in another encoding")
+        item.review_status = ReviewStatus.REJECTED
+        item.review_note = f"Merged into #{keep.id}: same video in another encoding"
+    s.flush()
+    return keeper
+
+
 def upsert_record(s: Session, rec: MediaRecord, rule: DiscoveryRule | None = None) -> tuple[MediaItem, bool]:
     """Insert or refresh a provider record. Returns (item, created)."""
     src = s.scalar(select(MediaSource).where(MediaSource.provider == rec.provider, MediaSource.external_id == rec.external_id))
+    if src is None:
+        src = merge_split_copies(s, rec)
     created = src is None
     now = utcnow()
     if created:
