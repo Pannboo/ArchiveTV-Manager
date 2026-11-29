@@ -26,19 +26,20 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # Same base as the image (Debian trixie, FFmpeg 7.x). The runner's own
+    # FFmpeg 6.1 fails the stream timing tests (stall/readahead).
+    container: python:3.13-slim-trixie
     steps:
       # Actions are pinned to a full commit SHA; the comment shows the version.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: "3.13"   # same as the image
-          cache: pip
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+      - name: Install FFmpeg and fonts
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core fonts-dejavu-extra fontconfig nodejs
       - name: Install dependencies
-        run: pip install -r requirements.txt pytest
+        run: pip install --no-cache-dir -r requirements.txt pytest
       - name: Run tests
         run: python -m pytest -q -p no:cacheprovider
 
