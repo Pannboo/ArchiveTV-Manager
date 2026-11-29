@@ -17,7 +17,7 @@ from . import cache, logos, monitor, packs
 from .catalogue import IPTV_TYPES
 from .config import settings
 from .db import backup_database, engine, session_scope, utcnow
-from .discovery import due_rules, notify, refresh_stale, run_rule
+from .discovery import due_rules, notify, refresh_stale, regroup_archive, regroup_due, run_rule
 from .enums import Eligibility, EntryKind, RightsStatus
 from .models import (
     AuditLog, CatchupSession, Channel, ChannelItem, PlaybackEvent, PlaybackSource, ScheduleEntry, ScheduleVersion, StreamSession,
@@ -30,6 +30,9 @@ last_run: dict[str, str] = {}
 
 
 async def discovery_tick() -> None:
+    if regroup_due():
+        # One-off: fold Archive items an older import split per encoding.
+        await regroup_archive()
     for rid in due_rules():
         try:
             res = await run_rule(rid)

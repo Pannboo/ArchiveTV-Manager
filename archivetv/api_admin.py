@@ -299,6 +299,13 @@ def media_status(item_id: int, body: StatusIn, user: str = Depends(require_api))
         return _detail(s, it)
 
 
+@router.post("/media/regroup")
+async def media_regroup():
+    """Fold Archive items that were split into one item per encoding."""
+    from .discovery import regroup_archive
+    return await regroup_archive()
+
+
 @router.post("/media/{item_id}/refresh")
 async def media_refresh(item_id: int):
     with session_scope() as s:
