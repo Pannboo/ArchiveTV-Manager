@@ -31,7 +31,7 @@ from fastapi.responses import JSONResponse, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import lineup, logos, themes
+from . import feeds, lineup, logos, themes
 from .config import settings
 from .db import session_scope, utcnow
 from .enums import GENERATED_KINDS, EntryKind, PlaybackType
@@ -138,10 +138,11 @@ def direct_playback(e: ScheduleEntry, at: datetime) -> dict | None:
 
 def programme_out(e: ScheduleEntry, detail: bool = False) -> dict:
     item = e.media_item
+    show = feeds.programme_show(e)[0]
     d = {
         "start": _iso(e.start), "end": _iso(e.end), "start_local": to_local(e.start).isoformat(),
-        "kind": e.kind, "title": (item.series if item and item.series else e.title),
-        "subtitle": item.title if item and item.series and item.title != item.series else None,
+        "kind": e.kind, "title": show or e.title,
+        "subtitle": feeds.episode_title(item.title, show) if show and item and item.title != show else None,
         "year": _year(item), "block": e.block_name,
     }
     if item is not None:

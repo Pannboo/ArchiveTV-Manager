@@ -129,8 +129,8 @@ def test_pods_split_the_bump_break_and_match_the_decade(session):
     starts = sorted({e.start for e in es if (e.state or {}).get("half") == "open"})
     assert all((b - a) >= timedelta(minutes=20) for a, b in zip(starts, starts[1:]))
     # Guides fold the commercials into the programme around them.
-    xml = feeds.build_xmltv(s, days=1, past_hours=0)
-    assert "Commercial break" not in xml
+    xml = feeds.build_xmltv(s, days=1, past_hours=0, now=NOW)
+    assert "<programme " in xml and "Commercial break" not in xml
 
 
 def test_a_long_reel_gives_a_pod_length_slice():

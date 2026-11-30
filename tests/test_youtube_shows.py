@@ -221,3 +221,24 @@ def test_a_rule_fed_channel_plays_runs_from_its_first_version(session):
     s.flush()
     first = lineup.publish(s, ch, reason="x", now=NOW, force=True)
     assert first.items[0]["id"] == cis[-1].media_item_id
+
+
+def test_the_guide_lists_detected_shows_with_episode_numbers(session):
+    from archivetv import feeds
+
+    s = session
+    ch = make_channel(s, mode=ScheduleMode.LINEUP, slug="guide")
+    ch.bump_every_minutes = 0
+    eps = [_yt(s, i, f"Flash Gordon (1936) - Chapter {i} of 13 - Part {i}") for i in range(1, 4)]
+    for it in eps:
+        assign_to_channel(s, it, ch.id)
+    for ci in ch.items:
+        ci.position = 0
+    s.flush()
+    s.refresh(ch)
+    maintain(s, ch, NOW)
+    xml = feeds.build_xmltv(s, days=1, past_hours=0, now=NOW)
+    assert '<title lang="en">Flash Gordon</title>' in xml
+    assert '<sub-title lang="en">Chapter 1 of 13 - Part 1</sub-title>' in xml
+    assert '<episode-num system="onscreen">E01</episode-num>' in xml
+    assert '<episode-num system="xmltv_ns">.0.</episode-num>' in xml

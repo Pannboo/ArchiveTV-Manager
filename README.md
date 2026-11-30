@@ -54,7 +54,7 @@ The compose file never touches Dispatcharr: no shared volumes, no database acces
 
 ## Adding ArchiveTV to Dispatcharr
 
-Dispatcharr (verified against **0.33.0**) only passes catch-up through for **Xtream Codes** accounts. ArchiveTV therefore exposes a small Xtream Codes-compatible upstream interface, and that is the recommended integration.
+Dispatcharr (verified against **0.33.0**; 0.34.1 release notes checked) only passes catch-up through for **Xtream Codes** accounts. ArchiveTV therefore exposes a small Xtream Codes-compatible upstream interface, and that is the recommended integration.
 
 ### 1. Xtream Codes account (live + catch-up)
 
@@ -76,6 +76,9 @@ Stream ids are ArchiveTV's internal channel ids and never change. Refreshing the
 - **System settings → Catch-up** must be enabled (the default), and so must the per-user catch-up option for each user.
 - **No recordings:** ArchiveTV never records, but Dispatcharr's DVR can. Check that nothing targets ArchiveTV channels under recordings, recurring rules and series rules (`/api/channels/recordings/`, `/recurring-rules/`, `/series-rules/`).
 - **Stream profile:** the default proxy profile works. ArchiveTV already outputs MPEG-TS (H.264 + AAC 48 kHz).
+- **Use Dispatcharr 0.34 or later** if your channels mix picture sizes. A lineup channel switches between 1280×720 cards, programmes passed through at their own size (a 360×240 commercial, a 1080p YouTube video) and re-encoded programmes when the logo is on. 0.34 made Dispatcharr's output profiles and fMP4 follow those mid-stream changes. MPEG-TS output was already fine. If a player still stumbles at a change, set that channel's **Stream output** to *transcode* in ArchiveTV, so everything leaves at one size.
+- **EPG refresh:** a lineup publishes a new running order when finds arrive, trims change or titles are tidied. It takes over at the next programme start, so the guide for later today can change. Set the ArchiveTV EPG source's refresh interval to a few hours (2–4) so Dispatcharr's guide keeps up. Past programmes never change, so catch-up is unaffected.
+- **Recreate, don't delete and reinstall:** stream ids are ArchiveTV channel ids. **Recreate** keeps the id, so Dispatcharr's channel keeps its stream. Deleting a channel (or a pack's channel) and installing it again gives it a new id. After the next account refresh, Dispatcharr drops the old stream and you add the new one to your channel.
 
 ### 3. Plain M3U (live only, optional)
 

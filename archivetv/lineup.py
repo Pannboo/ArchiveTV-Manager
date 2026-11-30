@@ -1009,6 +1009,11 @@ def to_entry(ch: Channel, sg: Segment, items: dict[int, MediaItem], start: datet
             return ScheduleEntry(channel_id=ch.id, start=start, end=end, kind=EntryKind.FILLER, media_item_id=mi.id,
                                  playback_source_id=it.get("source_id"), title=f"Commercial break: {mi.title}"[:512],
                                  description=None, state=state)
+        # The show and episode the lineup read from titles and playlists, for
+        # the guide (catalogue series/episodes are read from the item itself).
+        for k in ("series", "season", "episode"):
+            if it.get(k) is not None:
+                state[k] = it[k]
         return ScheduleEntry(channel_id=ch.id, start=start, end=end, kind=EntryKind.PROGRAMME, media_item_id=mi.id,
                              playback_source_id=it.get("source_id"), title=mi.title, description=mi.description, state=state)
     nxt = items.get((sg.next_item or {}).get("id"))

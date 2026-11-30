@@ -55,10 +55,38 @@ def _xmltv_time(dt: datetime) -> str:
     return dt.strftime("%Y%m%d%H%M%S") + " +0000"
 
 
-def build_xmltv(s: Session, days: int | None = None, past_hours: float | None = None, base_url: str | None = None) -> str:
+def programme_show(e) -> tuple[str | None, int | None, int | None]:
+    """(show, season, episode) for a guide entry: the catalogue's series, else
+    what a lineup read from titles and playlists (shows.py)."""
+    item, st = e.media_item, e.state or {}
+    if item and item.series:
+        return item.series, item.season, item.episode
+    show = st.get("series")
+    if not show:
+        return None, None, None
+    return show, st.get("season"), st.get("episode")
+
+
+def episode_title(title: str, show: str) -> str:
+    """The episode part of a title that starts with its show's name:
+    "Flash Gordon (1936) - Chapter 4 of 13 - Battling the Sea Beast" under
+    "Flash Gordon" → "Chapter 4 of 13 - Battling the Sea Beast"."""
+    import re
+
+    words = re.findall(r"[a-z0-9]+", show.lower())
+    if not words:
+        return title
+    rx = r"^\W*(?:the\s+)?" + r"\W+".join(map(re.escape, [w for w in words if w != "the"] or words)) + \
+         r"(?:\W+\(?(?:18|19|20)\d\d\)?)?\s*(?:[-–—|:,]\s*)?"
+    rest = re.sub(rx, "", title, count=1, flags=re.I).strip()
+    return rest if rest and rest != title and len(rest) >= 3 else title
+
+
+def build_xmltv(s: Session, days: int | None = None, past_hours: float | None = None, base_url: str | None = None,
+                now=None) -> str:
     """Programme guide. Past programmes are included for each channel's whole
     history period, so catch-up clients can list and request them."""
-    now = utcnow()
+    now = now or utcnow()
     end = now + timedelta(days=days or settings.schedule_days)
     channels = published_channels(s)
     out = ['<?xml version="1.0" encoding="UTF-8"?>', '<!DOCTYPE tv SYSTEM "xmltv.dtd">',
@@ -94,10 +122,11 @@ def build_xmltv(s: Session, days: int | None = None, past_hours: float | None = 
                 f"  <programme start={quoteattr(_xmltv_time(slot_start))} stop={quoteattr(_xmltv_time(slot_end))} channel={quoteattr(ch.tvg_id)}>"
             )
             item = e.media_item
-            title = item.series if item and item.series else e.title
+            show, season, episode = programme_show(e)
+            title = show or e.title
             out.append(f'    <title lang="en">{escape(title)}</title>')
-            if item and item.series and item.title != item.series:
-                out.append(f'    <sub-title lang="en">{escape(item.title)}</sub-title>')
+            if show and item and item.title != show:
+                out.append(f'    <sub-title lang="en">{escape(episode_title(item.title, show))}</sub-title>')
             desc = e.description or (item.description if item else None)
             if desc:
                 out.append(f'    <desc lang="en">{escape(desc[:1500])}</desc>')
@@ -112,12 +141,13 @@ def build_xmltv(s: Session, days: int | None = None, past_hours: float | None = 
                 out.append(f'    <category lang="en">{escape(str(c))}</category>')
             if item and item.thumbnail_url and item.artwork_in_epg:
                 out.append(f"    <icon src={quoteattr(item.thumbnail_url)} />")
-            if item and (item.season or item.episode):
-                sn = (item.season - 1) if item.season else ""
-                ep = (item.episode - 1) if item.episode else ""
+            if season or episode:
+                sn = (season - 1) if season else ""
+                ep = (episode - 1) if episode else ""
                 out.append(f'    <episode-num system="xmltv_ns">{sn}.{ep}.</episode-num>')
-                if item.season and item.episode:
-                    out.append(f'    <episode-num system="onscreen">S{item.season:02d}E{item.episode:02d}</episode-num>')
+                onscreen = f"S{season:02d}E{episode:02d}" if season and episode else (f"E{episode:02d}" if episode else "")
+                if onscreen:
+                    out.append(f'    <episode-num system="onscreen">{onscreen}</episode-num>')
             out.append("  </programme>")
     out.append("</tv>")
     return "\n".join(out) + "\n"
