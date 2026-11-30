@@ -26,6 +26,9 @@ from tests.test_scheduler import NOW, entries
     ("BONANZA S01E01 A ROSE FOR LOTTA", None, "Bonanza S01E01 A Rose for Lotta"),
     ("ROCKY II", None, "Rocky II"),
     ("THE 1930s IN COLOR", None, "The 1930s in Color"),
+    ("FLASH GORDON (1936) - Chapter 1 of 13 - The Planet of Peril", None, "Flash Gordon (1936) - Chapter 1 of 13 - The Planet of Peril"),
+    ("Flash Gordon (1936) – Episode 1: Planet of Peril | Serial in 4K", None, "Flash Gordon (1936) – Episode 1: Planet of Peril | Serial"),
+    ("NASA - Apollo 11 in HD", None, "NASA - Apollo 11"),
     # Left alone:
     ("Westward Ho, The Wagons!", None, "Westward Ho, The Wagons!"),
     ("Me, Myself and I", None, "Me, Myself and I"),

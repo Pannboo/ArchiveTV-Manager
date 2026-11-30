@@ -335,13 +335,15 @@ Usage is tracked, a reserve is kept for manual imports, and an exhausted quota p
 **Without a key**, pasting a single YouTube video link into *Import* still works through YouTube's official **oEmbed** endpoint (no key, no quota). It gives title, channel, thumbnail and the embedded player only:
 - Duration, description and restrictions stay unknown, and the item is flagged.
 - Embedding-disabled videos become reference-only; removed or private ones are marked unavailable.
-- Search, channel and playlist rules need the Data API key, unless you opt into unofficial discovery (below).
+- Without a key, search, channel and playlist rules use **keyless discovery with yt-dlp** (below), on by default.
 
 ### Airing YouTube videos
 
 YouTube streaming is on by default (`ATV_YOUTUBE_STREAMING`, or *Settings → Air YouTube videos*). YouTube items get a `youtube_stream` playback source, which yt-dlp resolves to YouTube's current stream addresses at play time. FFmpeg reads those directly, so nothing is downloaded or cached.
 
 - **The same gates as any source:** the item must be approved, the stream source must pass validation (FFprobe), and you must explicitly authorise its rights. Authorise only videos you are allowed to rebroadcast; that decision is yours.
+- **Home viewing** (`ATV_YOUTUBE_HOME_VIEWING`, or *Settings → Home viewing*): for a station that only plays inside your home. A YouTube video then plays much as if you'd opened it on youtube.com, so approving it is enough and auto-air packs air their YouTube finds. Switching it on clears videos already approved; anything you marked catalogue-only stays that way. Internet Archive finds still need a public-domain or Creative Commons licence. Leave it off if the station is reachable from outside your home.
+- **Show blocks:** YouTube uploads rarely say which show they belong to, so titles ("The Lone Ranger - …", "Bonanza S01E01 …", "Flash Gordon Chapter 3 …") and serial playlists are read for the show and the episode number. See [docs/YOUTUBE.md](docs/YOUTUBE.md).
 - **What it won't do:** log in or use cookies (so age-restricted, members-only and private videos fail), use proxies or bot-check workarounds, or play anything DRM-protected.
 - **Format:** YouTube serves video and audio separately, so FFmpeg gets two inputs. H.264 up to `ATV_YOUTUBE_STREAM_MAX_HEIGHT` (default 1080, also in Settings) is remuxed, and audio is normalised to AAC 48 kHz. 1080p60 is about 5.5 Mb/s per channel; higher resolutions cost bandwidth, not CPU. Catch-up and Start Over work like any other source.
 - **Fragility:** yt-dlp needs a JavaScript runtime for YouTube (Node is in the Docker image) and frequent updates, because YouTube changes often. When resolution fails, the usual failover moves the channel to its next eligible programme.
@@ -358,6 +360,14 @@ Paste a channel's live address, `https://www.youtube.com/@yourchannel/live` (or 
 - **When you're not live:** the source is marked offline and the channel falls back to its fallback programme, other eligible content, or the "off air" card. A background job rechecks offline live sources every minute, and once you go live it reschedules the channel automatically.
 - **Catch-up:** live programmes are never recorded, so they can't be replayed. Catch-up requests for them return "not available", and the guide lists them under the category "Live".
 - **Upcoming broadcasts** (scheduled but not started) count as offline until they begin.
+
+### Keyless discovery with yt-dlp (default without a key)
+
+`ATV_YOUTUBE_KEYLESS` (on by default, *Settings → Keyless YouTube discovery*) lists playlists, channels and searches with yt-dlp, which is already installed to play YouTube videos, and reads each new video's page for its details.
+
+- **Polite:** one request at a time, `ATV_YOUTUBE_UNOFFICIAL_INTERVAL` seconds apart. The same logged-out pages a browser sees, with no cookies, account or proxies. Ten new videos take about a minute.
+- **Playlists keep their order:** a playlist's name and each video's position are kept, so a serial uploaded as a playlist plays as a show in order.
+- **The official API wins** once you add a key. Keep yt-dlp up to date: YouTube changes often.
 
 ### Unofficial discovery without a key (opt-in)
 

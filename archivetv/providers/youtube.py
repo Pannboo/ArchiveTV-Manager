@@ -1,9 +1,10 @@
-"""YouTube discovery adapter — official YouTube Data API v3 only.
+"""YouTube discovery adapter.
 
-YouTube is a *discovery* provider here. Records it produces carry only
-embed/reference playback options; nothing in this module resolves, extracts
-or downloads media streams. Broadcasting a YouTube-discovered programme
-requires a separately authorised PlaybackSource attached by an administrator.
+Discovery uses the official Data API v3 when a key is set; without one,
+yt-dlp listings (ytdlp_meta.py, the default), opt-in ytscrape, or oEmbed for
+single videos. Records carry embed/reference options; with YouTube streaming
+on, ``with_stream_option`` adds the yt-dlp stream source that ytstream.py
+resolves at play time. See docs/YOUTUBE.md.
 """
 
 from __future__ import annotations
@@ -86,6 +87,16 @@ def parse_youtube_url(value: str) -> tuple[str, str] | None:
     return None
 
 
+def _playlist_raw(playlist_id: str, title: str | None, position: int | None) -> dict:
+    """What a playlist tells the lineup: the show (shows.assign_shows) and episode order."""
+    raw: dict[str, Any] = {"playlist_id": playlist_id}
+    if title:
+        raw["playlist_title"] = title[:200]
+    if position is not None:
+        raw["playlist_position"] = int(position)
+    return raw
+
+
 def parse_iso_duration(s: str | None) -> float | None:
     if not s:
         return None
@@ -134,6 +145,14 @@ class YouTubeProvider(MediaProvider):
         """ytscrape is used only when opted in and no official key exists."""
         return bool(settings.youtube_unofficial and not self.api_key)
 
+    @property
+    def keyless(self) -> bool:
+        """yt-dlp listings and metadata (ytdlp_meta.py) while no key is set and
+        ytscrape isn't chosen instead."""
+        from . import ytdlp_meta
+
+        return bool(settings.youtube_keyless and not self.api_key and not self.unofficial and ytdlp_meta.available())
+
     def _scrape(self):
         if self._scraper is None:
             import ytscrape
@@ -159,8 +178,9 @@ class YouTubeProvider(MediaProvider):
 
     def status(self) -> dict[str, Any]:
         return {
-            "configured": bool(self.api_key) or self.unofficial,
+            "configured": bool(self.api_key) or self.unofficial or self.keyless,
             "unofficial": self.unofficial,
+            "keyless": self.keyless,
             # Without a key, single-video imports still work via official oEmbed.
             "keyless_import": not self.api_key,
             "quota_used": self.quota.used(),
@@ -222,27 +242,51 @@ class YouTubeProvider(MediaProvider):
         return ch["id"], ch["snippet"]["title"], uploads
 
     async def _playlist_video_ids(self, playlist_id: str, limit: int) -> list[str]:
-        ids: list[str] = []
+        return [v for v, _ in await self._playlist_entries(playlist_id, limit)]
+
+    async def _playlist_entries(self, playlist_id: str, limit: int) -> list[tuple[str, int]]:
+        """(video id, 1-based position) in playlist order."""
+        out: list[tuple[str, int]] = []
         token = None
-        while len(ids) < limit:
+        while len(out) < limit:
             data = await self._call(
                 "playlistItems",
-                {"part": "contentDetails", "playlistId": playlist_id, "maxResults": min(50, limit - len(ids)), "pageToken": token},
+                {"part": "snippet,contentDetails", "playlistId": playlist_id, "maxResults": min(50, limit - len(out)),
+                 "pageToken": token},
             )
             for it in data.get("items") or []:
-                vid = (it.get("contentDetails") or {}).get("videoId")
+                sn = it.get("snippet") or {}
+                vid = (sn.get("resourceId") or {}).get("videoId") or (it.get("contentDetails") or {}).get("videoId")
                 if vid:
-                    ids.append(vid)
+                    out.append((vid, int(sn.get("position", len(out))) + 1))
             token = data.get("nextPageToken")
             if not token:
                 break
-        return ids
+        return out
+
+    async def _playlist_title(self, playlist_id: str) -> str | None:
+        try:
+            data = await self._call("playlists", {"part": "snippet", "id": playlist_id, "maxResults": 1})
+        except QuotaExhausted:
+            raise
+        except ProviderError:
+            return None
+        items = data.get("items") or []
+        return (items[0].get("snippet") or {}).get("title") if items else None
+
+    async def _playlist_stubs(self, playlist_id: str, limit: int) -> list[MediaRecord]:
+        entries = await self._playlist_entries(playlist_id, limit)
+        title = await self._playlist_title(playlist_id) if entries else None
+        return [MediaRecord(provider=self.name, external_id=v, title=v,
+                            raw=_playlist_raw(playlist_id, title, pos)) for v, pos in dict(entries).items()]
 
     async def search(self, query, filters, kind, max_results) -> list[MediaRecord]:
         filters = filters or {}
         limit = max(1, min(int(max_results), 500))
         if self.unofficial:
             return await self._search_unofficial(query, filters, kind, limit)
+        if self.keyless:
+            return await self._search_keyless(query, filters, kind, limit)
         playlist_of: str | None = None
         if kind == RuleKind.VIDEO:
             ref = parse_youtube_url(query or "")
@@ -251,14 +295,14 @@ class YouTubeProvider(MediaProvider):
             if ref[0] == "video":
                 ids = [ref[1]]
             elif ref[0] == "playlist":
-                ids, playlist_of = await self._playlist_video_ids(ref[1], limit), ref[1]
+                return await self._playlist_stubs(ref[1], limit)
             else:
                 _, _, uploads = await self.resolve_channel(ref[1])
                 ids = await self._playlist_video_ids(uploads, limit)
         elif kind == RuleKind.PLAYLIST:
             ref = parse_youtube_url(filters.get("playlist") or query or "")
             pid = ref[1] if ref and ref[0] == "playlist" else (filters.get("playlist") or query or "").strip()
-            ids, playlist_of = await self._playlist_video_ids(pid, limit), pid
+            return await self._playlist_stubs(pid, limit)
         elif kind == RuleKind.CHANNEL:
             # Enumerating the uploads playlist costs 1 unit/page vs 100 for search.
             _, _, uploads = await self.resolve_channel(filters.get("channel") or query or "")
@@ -269,6 +313,41 @@ class YouTubeProvider(MediaProvider):
             MediaRecord(provider=self.name, external_id=v, title=v, raw={"playlist_id": playlist_of} if playlist_of else {})
             for v in dict.fromkeys(ids)
         ]
+
+    async def _search_keyless(self, query, filters, kind, limit) -> list[MediaRecord]:
+        """Playlists, channels and searches listed by yt-dlp (no API key)."""
+        from . import ytdlp_meta
+
+        def stub(e: dict, raw: dict | None = None) -> MediaRecord:
+            return MediaRecord(provider=self.name, external_id=e["id"], title=e.get("title") or e["id"], raw=raw or {})
+
+        target = filters.get("playlist") if kind == RuleKind.PLAYLIST else (filters.get("channel") if kind == RuleKind.CHANNEL else None)
+        ref = parse_youtube_url(target or query or "") if kind != RuleKind.SEARCH else None
+        if kind == RuleKind.PLAYLIST and not ref and (target or query):
+            ref = ("playlist", (target or query).strip())
+        if ref and ref[0] == "video":
+            return [MediaRecord(provider=self.name, external_id=ref[1], title=ref[1])]
+        if ref and ref[0] == "playlist":
+            title, entries = await ytdlp_meta.list_videos(f"https://www.youtube.com/playlist?list={ref[1]}", limit)
+            return [stub(e, _playlist_raw(ref[1], title, e["position"])) for e in entries]
+        if ref and ref[0] in ("channel", "handle"):
+            base = f"https://www.youtube.com/{ref[1]}" if ref[0] == "handle" else f"https://www.youtube.com/channel/{ref[1]}"
+            _, entries = await ytdlp_meta.list_videos(base + "/videos", limit)
+        elif kind in (RuleKind.VIDEO, RuleKind.PLAYLIST, RuleKind.CHANNEL):
+            raise ProviderError(f"Unrecognised YouTube URL: {target or query}")
+        else:
+            q = (query or "").strip()
+            if not q:
+                raise ProviderError("a keyword search needs a query")
+            _, entries = await ytdlp_meta.list_videos(f"ytsearch{min(limit, 200)}:{q}", limit)
+        mn, mx = filters.get("min_duration"), filters.get("max_duration")
+        keep = []
+        for e in entries:
+            d = e.get("duration")
+            if d and ((mn and d < float(mn)) or (mx and d > float(mx))):
+                continue
+            keep.append(stub(e))
+        return keep
 
     async def _search_ids(self, query: str | None, filters: dict[str, Any], limit: int) -> list[str]:
         channel_id = None
@@ -388,6 +467,10 @@ class YouTubeProvider(MediaProvider):
     async def fetch_videos(self, ids: list[str]) -> list[MediaRecord]:
         if self.unofficial:
             recs = [await self._fetch_unofficial(v) for v in ids]
+        elif self.keyless:
+            from . import ytdlp_meta
+
+            recs = [await ytdlp_meta.video_record(v) or _unavailable_record(v) for v in ids]
         elif not self.api_key:
             recs = [await self.oembed_record(v) for v in ids]
         else:
@@ -410,11 +493,15 @@ class YouTubeProvider(MediaProvider):
 
     async def expand(self, stubs: list[MediaRecord]) -> list[MediaRecord]:
         recs = await self.fetch_videos([s.external_id for s in stubs])
-        pl = {s.external_id: s.raw.get("playlist_id") for s in stubs}
+        raws = {s.external_id: s.raw or {} for s in stubs}
         for r in recs:
-            if pl.get(r.external_id):
-                r.parent_external_id = pl[r.external_id]
-                r.restrictions["playlist_id"] = pl[r.external_id]
+            raw = raws.get(r.external_id) or {}
+            if raw.get("playlist_id"):
+                r.parent_external_id = raw["playlist_id"]
+                r.restrictions["playlist_id"] = raw["playlist_id"]
+                for k in ("playlist_title", "playlist_position"):
+                    if raw.get(k) is not None:
+                        r.restrictions[k] = raw[k]
         return recs
 
     async def get_metadata(self, media_id: str) -> MediaRecord | None:
@@ -467,6 +554,9 @@ STREAM_FLAG = ("YouTube streaming is on: this item can air once approved, but on
                "if you are allowed to rebroadcast it")
 
 
+HOME_STREAM_FLAG = "YouTube streaming with home viewing: this video airs once you approve it"
+
+
 def with_stream_option(rec: MediaRecord) -> MediaRecord:
     """Add the yt-dlp stream source (ATV_YOUTUBE_STREAMING, on by default) to
     available, non-live videos. It still needs approval, a passing
@@ -480,7 +570,8 @@ def with_stream_option(rec: MediaRecord) -> MediaRecord:
         label="YouTube stream (yt-dlp)", eligibility=Eligibility.UNVERIFIED, iptv_capable=True, priority=500,
     ))
     # The "discovery only" note no longer applies once streaming is on.
-    rec.flags = [f for f in rec.flags if f != DISCOVERY_ONLY_FLAG] + [STREAM_FLAG]
+    note = HOME_STREAM_FLAG if settings.youtube_home_viewing else STREAM_FLAG
+    rec.flags = [f for f in rec.flags if f != DISCOVERY_ONLY_FLAG] + [note]
     return rec
 
 

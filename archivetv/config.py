@@ -79,10 +79,14 @@ class Settings:
     # InnerTube API) used only while no API key is configured. Metadata only;
     # may conflict with YouTube's Terms of Service and can break without notice.
     youtube_unofficial: bool = field(default_factory=lambda: _bool("ATV_YOUTUBE_UNOFFICIAL", False))
+    youtube_keyless: bool = field(default_factory=lambda: _bool("ATV_YOUTUBE_KEYLESS", True))
     youtube_unofficial_interval: int = field(default_factory=lambda: _int("ATV_YOUTUBE_UNOFFICIAL_INTERVAL", 2))
     # Air approved, rights-authorised YouTube items by resolving their streams
     # with yt-dlp at play time. On by default; false makes YouTube discovery-only.
     youtube_streaming: bool = field(default_factory=lambda: _bool("ATV_YOUTUBE_STREAMING", True))
+    # A station that only plays inside your home: approving a YouTube video is
+    # enough for it to air, like opening it on youtube.com (no rebroadcast check).
+    youtube_home_viewing: bool = field(default_factory=lambda: _bool("ATV_YOUTUBE_HOME_VIEWING", False))
     youtube_stream_max_height: int = field(default_factory=lambda: _int("ATV_YOUTUBE_STREAM_MAX_HEIGHT", 1080))
 
     timezone: ZoneInfo = field(default_factory=lambda: ZoneInfo(_env("ATV_DISPLAY_TZ", "Europe/London") or "Europe/London"))

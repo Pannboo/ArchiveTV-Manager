@@ -8,6 +8,7 @@ os.environ.setdefault("ATV_MEDIA_DIR", str(_tmp / "media"))
 os.environ.setdefault("ATV_JOBS_ENABLED", "0")
 os.environ.setdefault("ATV_ADMIN_PASSWORD", "test-password")
 os.environ.setdefault("ATV_LOG_FORMAT", "text")
+os.environ.setdefault("ATV_YOUTUBE_KEYLESS", "0")  # tests never reach YouTube through yt-dlp
 
 import pytest  # noqa: E402
 

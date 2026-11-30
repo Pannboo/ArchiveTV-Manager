@@ -32,7 +32,7 @@ _NOISE = re.compile(r"\b(full (episode|movie)|hd|sd|1080p|720p|480p|official|rem
 _UPLOAD_NOISE = (r"(?:full\s+(?:hd|episodes?|movies?|films?|cartoons?|shows?|length(?:\s+(?:movie|film))?)|complete\s+episodes?|"
                  r"high\s+quality|hq|hd|uhd|4k|\d{3,4}p|official\s+video|public\s+domain|free\s+movies?)")
 _NOISE_BRACKET = re.compile(r"\s*[(\[]\s*" + _UPLOAD_NOISE + r"(?:\s*[/,|-]\s*" + _UPLOAD_NOISE + r")*\s*[)\]]", re.I)
-_NOISE_TAIL = re.compile(r"\s*(?:[-|–—:]\s*)?\b" + _UPLOAD_NOISE + r"\s*[!.]*\s*$", re.I)
+_NOISE_TAIL = re.compile(r"\s*(?:[-|–—:]\s*)?(?:\bin\s+)?\b" + _UPLOAD_NOISE + r"\s*[!.]*\s*$", re.I)
 _TAIL_ARTICLE = re.compile(r"^(?P<body>.+?),\s*(?P<art>the|a|an|la|le|les|il|el|der|die|das|l')$", re.I)
 _TAIL_PARTS = re.compile(r"(?P<main>.*?)(?P<tail>(?:\s*[(\[][^()\[\]]*[)\]])*)$")
 _SMALL = {"a", "an", "and", "as", "at", "but", "by", "for", "from", "in", "into", "nor", "of", "on", "or", "the", "to", "vs", "with"}
@@ -90,9 +90,14 @@ def tidy_title(title: str | None, creator: str | None = None) -> str:
         if t2 == t or not t2:
             break
         t = t2
-    letters = [ch for w in t.split() if not any(c.isdigit() for c in w) for ch in w if ch.isalpha()]
-    if len(letters) >= 4 and all(ch.isupper() for ch in letters):
-        t = _title_case(t)
+    # Shouting, in the whole title or one part of it ("FLASH GORDON (1936) - Chapter 1").
+    pieces = re.split(r"(:\s+|\s+[-–—|]\s+)", t)
+    for i in range(0, len(pieces), 2):
+        letters = [ch for w in pieces[i].split() if not any(c.isdigit() for c in w) for ch in w if ch.isalpha()]
+        acronym = len(pieces[i].split()) == 1 and len(letters) <= 5  # NASA, BBC, USSR
+        if len(letters) >= 4 and not acronym and all(ch.isupper() for ch in letters):
+            pieces[i] = _title_case(pieces[i])
+    t = "".join(pieces)
     m = _TAIL_PARTS.match(t)
     main, tail = m.group("main"), m.group("tail")
     # Each part of "Series: Episode" or "Series - Episode" can be inverted.
@@ -534,9 +539,49 @@ def set_review_status(s: Session, item: MediaItem, status: ReviewStatus, actor: 
     if note:
         item.review_note = note
     _audit(s, item, "review", prev, status, note, actor)
+    if status == ReviewStatus.APPROVED:
+        home_viewing_authorise(s, item, actor=actor)
     if status == ReviewStatus.APPROVED and item.source and item.source.rule:
         for ch in item.source.rule.channels:
             assign_to_channel(s, item, ch.id)
+
+
+HOME_VIEWING_NOTE = "home viewing: plays inside your home, as if opened on youtube.com (no rebroadcast check)"
+
+
+def home_viewing_on() -> bool:
+    return bool(settings.youtube_home_viewing and settings.youtube_streaming)
+
+
+def home_viewing_authorise(s: Session, item: MediaItem, actor: str = "system") -> int:
+    """With home viewing on, an approved YouTube video's yt-dlp stream is
+    authorised along with the approval. Sources someone marked catalogue-only
+    or restricted keep that decision."""
+    if not home_viewing_on() or item.review_status != ReviewStatus.APPROVED:
+        return 0
+    if not item.source or item.source.provider != "youtube":
+        return 0
+    n = 0
+    for ps in item.playback_sources:
+        if ps.playback_type == PlaybackType.YOUTUBE_STREAM and ps.rights_status == RightsStatus.UNREVIEWED:
+            set_rights(s, ps, RightsStatus.AUTHORISED, note=HOME_VIEWING_NOTE, actor=actor)
+            n += 1
+    return n
+
+
+def home_viewing_sweep(s: Session) -> int:
+    """Authorise the streams of approved YouTube videos still waiting on a
+    rights decision (home viewing just switched on, or a stream source
+    added after approval). Returns how many sources it authorised."""
+    if not home_viewing_on():
+        return 0
+    rows = s.scalars(
+        select(MediaItem).join(MediaSource, MediaItem.source_id == MediaSource.id).join(PlaybackSource, PlaybackSource.media_item_id == MediaItem.id)
+        .where(MediaSource.provider == "youtube", MediaItem.review_status == ReviewStatus.APPROVED,
+               PlaybackSource.playback_type == PlaybackType.YOUTUBE_STREAM, PlaybackSource.rights_status == RightsStatus.UNREVIEWED)
+        .distinct()
+    ).all()
+    return sum(home_viewing_authorise(s, it, actor="home-viewing") for it in rows)
 
 
 def assign_to_channel(s: Session, item: MediaItem, channel_id: int, role: ChannelRole = ChannelRole.PROGRAMME) -> ChannelItem:

@@ -146,6 +146,7 @@ def test_youtube_keyless_import_uses_oembed(session, monkeypatch):
     from archivetv.config import settings
 
     monkeypatch.setattr(settings, "youtube_streaming", False)
+    monkeypatch.setattr(settings, "youtube_keyless", False)  # oEmbed only: yt-dlp listings off
 
     import httpx
 

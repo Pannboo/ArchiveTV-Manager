@@ -503,8 +503,14 @@ def engine_for(s: Session, ch: Channel) -> Engine:
 
 
 def manifest_items(s: Session, ch: Channel) -> list[dict]:
-    """Manifest entries for the channel's schedulable programmes."""
+    """Manifest entries for the channel's schedulable programmes. Which show
+    each belongs to is decided across the whole channel (shows.assign_shows):
+    a title prefix only counts as a show when several programmes share it."""
+    from .shows import Programme, assign_shows, parse_episode
+
     out = []
+    progs: list[Programme] = []
+    meta: dict[int, MediaItem] = {}
     for ci in ch.items:
         if ci.role != ChannelRole.PROGRAMME:
             continue
@@ -521,7 +527,7 @@ def manifest_items(s: Session, ch: Channel) -> list[dict]:
         if out_s - in_s < 1:
             continue
         d = {"id": item.id, "source_id": ps.id, "duration": out_s - in_s, "title": item.title[:200],
-             "pos": ci.position}
+             "pos": ci.position, "cid": ci.id}
         if in_s:
             d["in_s"] = in_s
         if out_s < full:
@@ -529,16 +535,33 @@ def manifest_items(s: Session, ch: Channel) -> list[dict]:
         year = (item.publication_date or "")[:4]
         if year.isdigit():
             d["year"] = year
-        show = series_of(item.series, item.title)
-        if show:
-            d["series"] = show
-            if item.season is not None:
-                d["season"] = item.season
-            if item.episode is not None:
-                d["episode"] = item.episode
-            if item.publication_date:
-                d["date"] = item.publication_date[:10]
+        restr = item.restrictions or {}
+        ep = parse_episode(item.title) if item.episode is None else None
+        progs.append(Programme(item.id, item.title or "", series=item.series, colon_show=series_of(None, item.title),
+                               playlist_id=restr.get("playlist_id"), playlist_title=restr.get("playlist_title"),
+                               episode_marked=item.episode is not None or bool(ep and ep.episode is not None)))
+        meta[item.id] = item
         out.append(d)
+    shows = assign_shows(progs)
+    for d in out:
+        show = shows.get(d["id"])
+        if not show:
+            continue
+        item = meta[d["id"]]
+        d["series"] = show
+        season, episode = item.season, item.episode
+        if episode is None:
+            ep = parse_episode(item.title)
+            season, episode = (season if season is not None else ep.season), ep.episode
+        if season is not None:
+            d["season"] = season
+        if episode is not None:
+            d["episode"] = episode
+        pl = (item.restrictions or {}).get("playlist_position")
+        if isinstance(pl, int):
+            d["pl"] = pl
+        if item.publication_date:
+            d["date"] = item.publication_date[:10]
     return out
 
 
@@ -557,7 +580,7 @@ def series_of(series: str | None, title: str | None) -> str | None:
 
 
 def _episode_key(d: dict) -> tuple:
-    return (d.get("season") or 0, d.get("episode") or 0, d.get("date") or "", d.get("title") or "", d["id"])
+    return (d.get("season") or 0, d.get("episode") or 0, d.get("pl", 1 << 30), d.get("date") or "", d.get("title") or "", d["id"])
 
 
 def run_length(ch: Channel, episodes: list[dict]) -> int:
@@ -658,6 +681,18 @@ def _order(ch: Channel, pool: list[dict], prev: Version | None, v: int, position
     return order
 
 
+def _hand_ordered(pool: list[dict]) -> bool:
+    """Whether someone arranged the running order of a channel fed by
+    discovery rules: its positions differ from the order the programmes
+    were added in (otherwise they're just the order found, and shows
+    should play in runs)."""
+    if not any(d.get("pos") for d in pool):
+        return False
+    by_pos = [d["id"] for d in sorted(pool, key=lambda d: (d.get("pos") or 0, d.get("cid") or 0))]
+    added = [d["id"] for d in sorted(pool, key=lambda d: d.get("cid") or 0)]
+    return by_pos != added
+
+
 def block_config(ch: Channel) -> dict | None:
     minutes = int(ch.bump_every_minutes or 0)
     if minutes <= 0:
@@ -750,6 +785,9 @@ def _new_version(s: Session, ch: Channel, *, reason: str, actor: str, now: datet
 
     # A pack's positions are just the order things were found: shuffle those.
     curated = s.scalar(select(ChannelPack.id).where(ChannelPack.channel_id == ch.id)) is None
+    if curated and ch.rules and not _hand_ordered(pool):
+        # Fed by discovery rules: positions are only the order things were found.
+        curated = False
     items = _order(ch, pool, None if (reshuffle or cur is None) else cur, v, positions=curated and not reshuffle,
                    salt=f"reshuffle:{v}" if reshuffle else "order")
     start_index = 0
@@ -769,6 +807,7 @@ def _new_version(s: Session, ch: Channel, *, reason: str, actor: str, now: datet
             start_index = next((ids.index(c) for c in old[i:] + old[:i] if c in ids), 0)
     for d in items:
         d.pop("pos", None)
+        d.pop("cid", None)
     row = LineupVersion(channel_id=ch.id, v=v, items=items, epoch_ms=eff, effective_at_ms=eff,
                         start_index=start_index, block=block, bumps=bumps, reason=reason[:32], actor=actor[:64],
                         created_at=now)

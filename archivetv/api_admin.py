@@ -956,6 +956,7 @@ def get_settings(request: Request):
 async def patch_settings(values: dict[str, str | int | bool | None]):
     """Update admin-tunable (non-secret) settings."""
     lab_before = settings.packs_air_everything
+    home_before = settings.youtube_home_viewing
     unknown = set(values) - set(appsettings.TUNABLES)
     if unknown:
         raise HTTPException(400, f"unknown settings: {', '.join(sorted(unknown))}")
@@ -975,6 +976,17 @@ async def patch_settings(values: dict[str, str | int | bool | None]):
     errors = appsettings.save(merged)
     if errors:
         raise HTTPException(400, "; ".join(errors))
+    if settings.youtube_home_viewing and not home_before:
+        # Home viewing on: approved YouTube videos air, and auto-air packs air the YouTube finds they held back.
+        import asyncio
+
+        from . import packs
+        from .catalogue import home_viewing_sweep
+
+        with session_scope() as s:
+            home_viewing_sweep(s)
+        _background.add(t := asyncio.create_task(packs.reapply_all(), name="packs-home-viewing"))
+        t.add_done_callback(_background.discard)
     if settings.packs_air_everything and not lab_before:
         # Lab mode on: air what auto-air packs have been holding back, now.
         import asyncio

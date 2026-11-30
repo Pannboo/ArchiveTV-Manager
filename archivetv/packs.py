@@ -492,6 +492,10 @@ def auto_air_evidence(item: MediaItem, ps, public_domain_collections: list[str])
             return True, f"in the '{sorted(pd)[0]}' collection, which the pack declares public domain"
         return False, "no public-domain or Creative Commons licence on the Archive item"
     if provider == "youtube":
+        from .catalogue import home_viewing_on
+
+        if home_viewing_on() and ps.playback_type == PlaybackType.YOUTUBE_STREAM:
+            return True, "home viewing: YouTube plays inside your home"
         if (item.restrictions or {}).get("youtube_license") != "creativeCommon":
             return False, "standard YouTube licence: needs your review"
         if ps.playback_type != PlaybackType.YOUTUBE_STREAM:
@@ -771,7 +775,7 @@ async def reapply_waiting(pack_id: int, waiting: list[int] | None = None, revali
 
 
 async def reapply_all() -> int:
-    """Lab mode switched on: air what every auto-air pack has been holding back."""
+    """Lab mode or home viewing switched on: air what every auto-air pack has been holding back."""
     with session_scope() as s:
         ids = list(s.scalars(select(ChannelPack.id).where(ChannelPack.enabled.is_(True),
                                                           ChannelPack.policy == PackPolicy.AUTO_AIR)).all())
@@ -781,7 +785,7 @@ async def reapply_all() -> int:
             total += await reapply_waiting(pid, revalidate=False)
         except Exception:
             log.exception("pack %s: re-applying the policy failed", pid)
-    log.info("lab mode: %s waiting find(s) put on air", total)
+    log.info("packs: %s waiting find(s) put on air", total)
     return total
 
 

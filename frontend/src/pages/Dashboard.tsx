@@ -9,7 +9,7 @@ interface Dash {
   channels: { id: number; slug: string; name: string; number: number | null; enabled: boolean; now: Entry | null; next: Entry | null;
     eligible: number; horizon: string | null }[];
   events: { at: string; message: string }[];
-  providers: { name: string; label: string; configured: boolean; unofficial?: boolean; last_success_at: string | null; last_error: string | null;
+  providers: { name: string; label: string; configured: boolean; unofficial?: boolean; keyless?: boolean; last_success_at: string | null; last_error: string | null;
     last_error_at: string | null; quota_used?: number; quota_limit?: number }[];
   rules: Rule[];
   unavailable_sources: number;
@@ -87,7 +87,8 @@ export default function Dashboard() {
           {data.providers.map((p) => (
             <div key={p.name} className="small" style={{ marginBottom: 8 }}>
               <b>{p.label}</b> {!p.configured && <Chip cls="bad">not configured</Chip>}
-              {p.unofficial && <Chip cls="warn" title="ytscrape: YouTube's private API, used until an API key is added">unofficial (no key)</Chip>}<br />
+              {p.unofficial && <Chip cls="warn" title="ytscrape: YouTube's private API, used until an API key is added">unofficial (no key)</Chip>}
+              {p.keyless && <Chip cls="warn" title="yt-dlp reads playlists, channels and searches until an API key is added">keyless (yt-dlp)</Chip>}<br />
               Last success: {t(p.last_success_at)}
               {p.last_error && <><br /><Chip cls="bad">error</Chip> {t(p.last_error_at)} — {p.last_error.slice(0, 160)}</>}
               {p.quota_limit !== undefined && <><br />Quota today: {p.quota_used} / {p.quota_limit} units</>}
