@@ -42,3 +42,15 @@ def session():
 @pytest.fixture()
 def fixtures_dir() -> Path:
     return Path(__file__).parent / "fixtures"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_providers():
+    """Tests that install a fake provider (set_provider) must not leak it
+    into later tests."""
+    from archivetv import providers
+
+    before = dict(providers._registry)
+    yield
+    providers._registry.clear()
+    providers._registry.update(before)
