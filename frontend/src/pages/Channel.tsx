@@ -1,44 +1,76 @@
 import { useEffect, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, qs, type Bump, type ChannelDetail, type LineupInfo, type MediaSummary, type Paged, type Rule } from "../api";
 import { Act, Chip, Field, fmtDur, fmtTime, Loading, StatusChip, useLoad, useMeta } from "../ui";
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
+const TABS = [["programming", "Programming"], ["settings", "Settings"], ["look", "Look & logo"], ["danger", "Danger zone"]] as const;
+type Tab = (typeof TABS)[number][0];
+
+const MODE_HELP: Record<string, string> = {
+  lineup: "Always-on station: a published running order on a fixed clock, with bump breaks.",
+  shuffle: "Rolling schedule: picks programmes at random, avoiding recent repeats.",
+  sequential: "Rolling schedule: plays programmes in their listed order.",
+  block: "Rolling schedule shaped by recurring time blocks.",
+};
+
 export default function ChannelPage() {
   const id = Number(useParams().id);
+  const [params, setParams] = useSearchParams();
+  const tab = (TABS.find(([k]) => k === params.get("tab"))?.[0] ?? "programming") as Tab;
   const ch = useLoad(() => api.get<ChannelDetail>(`/channels/${id}`), [id]);
   if (!ch.data) return <Loading error={ch.error} loading={ch.loading} />;
   const c = ch.data;
+  const lineup = c.mode === "lineup";
+  const airing = c.items.filter((i) => i.schedulable).length;
   return (
     <>
-      <div className="spread">
-        <h1>{c.name} <span className="small muted"><code>{c.slug}</code></span></h1>
-        <span className="row">
+      <div className="page-head">
+        <div className="title-row">
+          {c.logo && <img className="logo" src={c.logo_file ? `/logos/${c.logo_file}` : c.logo} alt="" />}
+          <div>
+            <h1>{c.number != null && <span className="muted">{c.number} </span>}{c.name}</h1>
+            <div className="sub">
+              <span className={`dot ${c.enabled ? "ok" : ""}`} />{c.enabled ? "On air" : "Disabled"}
+              <span>·</span><Chip cls="accent">{c.mode}</Chip>
+              {c.pack_id && <Chip>pack</Chip>}
+              <span>·</span><span>{airing} of {c.items.length} programmes can air</span>
+              <span>·</span><code>{c.slug}</code>
+            </div>
+          </div>
+        </div>
+        <div className="row">
           <Link className="btn" to={`/schedule?channel=${c.id}`}>Schedule</Link>
           <Act run={async () => api.post<{ added: number }>(`/channels/${c.id}/schedule/generate?mode=regenerate`)}
-            confirm={c.mode === "lineup" ? "Publish a freshly shuffled lineup? It takes over when the current segment ends."
+            confirm={lineup ? "Publish a freshly shuffled lineup? It takes over when the current segment ends."
               : "Rebuild all upcoming entries? The programme on air now is kept."}
-            ok={(r) => `Schedule regenerated (${(r as { added: number }).added} entries).`}>{c.mode === "lineup" ? "Reshuffle lineup" : "Regenerate schedule"}</Act>
-        </span>
-      </div>
-      <div className="two">
-        <div>
-          <SettingsForm c={c} onSaved={ch.reload} />
-          {c.mode === "lineup" && <LineupPanel c={c} onSaved={ch.reload} />}
-          <ItemsPanel c={c} setC={ch.setData} />
-        </div>
-        <div>
-          <LookPanel c={c} />
-          <LogoPanel c={c} setC={ch.setData} />
-          <BlocksPanel c={c} setC={ch.setData} reload={ch.reload} />
-          <RecreatePanel c={c} onDone={ch.reload} />
-          <DeletePanel c={c} />
+            ok={(r) => (lineup ? "Reshuffled lineup published." : `Schedule regenerated (${(r as { added: number }).added} entries).`)}>
+            {lineup ? "Reshuffle lineup" : "Regenerate schedule"}</Act>
         </div>
       </div>
+      {c.now_playing && <div className="now-card" style={{ marginBottom: 16 }}><span className="label">On now</span><span>{c.now_playing}</span></div>}
+      <div className="tabs" role="tablist">
+        {TABS.map(([k, name]) => (
+          <button key={k} role="tab" aria-selected={tab === k} className={`${tab === k ? "on" : ""}${k === "danger" ? " danger-tab" : ""}`}
+            onClick={() => setParams(k === "programming" ? {} : { tab: k }, { replace: true })}>{name}</button>
+        ))}
+      </div>
+      {tab === "programming" && <>
+        {lineup && <LineupPanel c={c} onSaved={ch.reload} />}
+        <ItemsPanel c={c} setC={ch.setData} />
+        {!lineup && <BlocksPanel c={c} setC={ch.setData} reload={ch.reload} />}
+      </>}
+      {tab === "settings" && <SettingsForm c={c} onSaved={ch.reload} />}
+      {tab === "look" && <div className="two"><LookPanel c={c} /><LogoPanel c={c} setC={ch.setData} /></div>}
+      {tab === "danger" && <div className="two"><div><RecreatePanel c={c} onDone={ch.reload} /><DeletePanel c={c} /></div><div /></div>}
     </>
   );
 }
+
+const EDITABLE = ["name", "tvg_id", "group_title", "logo_url", "mode", "seed", "repeat_avoid_count", "playback_format", "number",
+  "fallback_item_id", "catchup_days", "description", "enabled", "idents_between", "filler_pad", "catchup_enabled", "rule_ids",
+  "breaks_enabled", "break_seconds", "card_theme", "break_style", "bump_every_minutes"] as const;
 
 function SettingsForm({ c, onSaved }: { c: ChannelDetail; onSaved: () => void }) {
   const meta = useMeta();
@@ -46,67 +78,109 @@ function SettingsForm({ c, onSaved }: { c: ChannelDetail; onSaved: () => void })
   const init = () => ({ ...c, number: c.number?.toString() ?? "", logo_url: c.logo_url ?? "", description: c.description ?? "",
     fallback_item_id: c.fallback_item_id?.toString() ?? "", card_theme: c.card_theme ?? "auto" });
   const [f, setF] = useState(init);
-  useEffect(() => setF(init()), [c.id]);
+  useEffect(() => setF(init()), [c]);  // a fresh copy of the channel (after loading or saving) resets the form
   const txt = (k: "name" | "tvg_id" | "group_title" | "logo_url" | "seed" | "description" | "number") =>
     ({ value: f[k] as string, onChange: (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value }) });
   const chk = (k: "enabled" | "idents_between" | "filler_pad" | "catchup_enabled" | "breaks_enabled") =>
     ({ checked: f[k], onChange: (e: { target: { checked: boolean } }) => setF({ ...f, [k]: e.target.checked }) });
+  const lineup = f.mode === "lineup";
+  const base = init();
+  const dirty = EDITABLE.some((k) => JSON.stringify(f[k]) !== JSON.stringify(base[k]));
   return (
     <div className="panel">
-      <h3 style={{ marginTop: 0 }}>Settings</h3>
-      <div className="fields">
-        <Field label="Name"><input type="text" {...txt("name")} /></Field>
-        <Field label="Number"><input type="number" {...txt("number")} /></Field>
-        <Field label="TVG ID"><input type="text" {...txt("tvg_id")} /></Field>
-        <Field label="Group"><input type="text" {...txt("group_title")} /></Field>
-        <Field label="Logo URL (an uploaded logo takes precedence)"><input type="url" {...txt("logo_url")} /></Field>
-        <Field label="Mode"><select value={f.mode} onChange={(e) => setF({ ...f, mode: e.target.value })}>{meta.modes.map((m) => <option key={m}>{m}</option>)}</select></Field>
-        <Field label="Shuffle seed"><input type="text" {...txt("seed")} /></Field>
-        <Field label="Avoid repeating last N items"><input type="number" min={0} value={f.repeat_avoid_count}
-          onChange={(e) => setF({ ...f, repeat_avoid_count: Number(e.target.value) })} /></Field>
-        <Field label="Output"><select value={f.playback_format} onChange={(e) => setF({ ...f, playback_format: e.target.value })}>
-          {meta.formats.map((m) => <option key={m}>{m}</option>)}</select></Field>
-        <Field label="Fallback programme"><select value={f.fallback_item_id} onChange={(e) => setF({ ...f, fallback_item_id: e.target.value })}>
-          <option value="">— generated “off air” card —</option>
-          {c.items.map((i) => <option key={i.id} value={i.media_item_id}>{i.title?.slice(0, 60)}</option>)}</select></Field>
-        <Field label="Look (break cards and drawn logo)"><select value={f.card_theme} onChange={(e) => setF({ ...f, card_theme: e.target.value })}>
-          {meta.looks.map((l) => <option key={l.key} value={l.key}>{l.label}</option>)}</select></Field>
-        <Field label="Break style"><select value={f.break_style} onChange={(e) => setF({ ...f, break_style: e.target.value as ChannelDetail["break_style"] })}>
-          <option value="auto">Automatic (from the look)</option>
-          <option value="bumper">Animated “Coming up next” bumper</option>
-          <option value="lineup">“Up next” lineup card</option></select></Field>
-        {f.mode === "lineup" && <Field label="Bump break after about (minutes; 0 = after every programme)">
-          <input type="number" min={0} max={240} value={f.bump_every_minutes}
-            onChange={(e) => setF({ ...f, bump_every_minutes: Number(e.target.value) })} /></Field>}
-        <Field label="Break card length (seconds)"><input type="number" min={4} max={120} value={f.break_seconds}
-          onChange={(e) => setF({ ...f, break_seconds: Number(e.target.value) })} /></Field>
-        <Field label="Programme history (catch-up window)"><select value={f.catchup_days} onChange={(e) => setF({ ...f, catchup_days: Number(e.target.value) })}>
-          {meta.retention_choices.map((d) => <option key={d} value={d}>{d} day{d > 1 ? "s" : ""}</option>)}</select></Field>
+      <fieldset>
+        <legend>Basics</legend>
+        <div className="fields">
+          <Field label="Name"><input type="text" {...txt("name")} /></Field>
+          <Field label="Number"><input type="number" {...txt("number")} /></Field>
+          <Field label="Group (IPTV category)"><input type="text" {...txt("group_title")} /></Field>
+          <Field label="TVG ID (guide id)"><input type="text" {...txt("tvg_id")} /></Field>
+        </div>
+        <Field label="Description"><textarea rows={2} {...txt("description")} /></Field>
+        <label className="inline"><input type="checkbox" {...chk("enabled")} /> Enabled: published in the M3U, XMLTV and Xtream feeds</label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Programming</legend>
+        <p className="hint">{MODE_HELP[f.mode] ?? ""}</p>
+        <div className="fields">
+          <Field label="Mode"><select value={f.mode} onChange={(e) => setF({ ...f, mode: e.target.value })}>{meta.modes.map((m) => <option key={m}>{m}</option>)}</select></Field>
+          {lineup ? (
+            <Field label="Bump break after about (minutes)" hint="0 = a bump after every programme">
+              <input type="number" min={0} max={240} value={f.bump_every_minutes}
+                onChange={(e) => setF({ ...f, bump_every_minutes: Number(e.target.value) })} /></Field>
+          ) : <>
+            <Field label="Shuffle seed"><input type="text" {...txt("seed")} /></Field>
+            <Field label="Avoid repeating the last N programmes"><input type="number" min={0} value={f.repeat_avoid_count}
+              onChange={(e) => setF({ ...f, repeat_avoid_count: Number(e.target.value) })} /></Field>
+          </>}
+          <Field label="When nothing can air"><select value={f.fallback_item_id} onChange={(e) => setF({ ...f, fallback_item_id: e.target.value })}>
+            <option value="">Show the generated “off air” card</option>
+            {c.items.map((i) => <option key={i.id} value={i.media_item_id}>Play: {i.title?.slice(0, 60)}</option>)}</select></Field>
+        </div>
+        {!lineup && <div className="checks">
+          <label className="inline"><input type="checkbox" {...chk("idents_between")} /> Station ident between programmes</label>
+          <label className="inline"><input type="checkbox" {...chk("filler_pad")} /> Pad up to block starts with filler</label>
+        </div>}
+      </fieldset>
+
+      <fieldset>
+        <legend>Breaks</legend>
+        <div className="fields">
+          <Field label="Break style"><select value={f.break_style} onChange={(e) => setF({ ...f, break_style: e.target.value as ChannelDetail["break_style"] })}>
+            <option value="auto">Automatic (from the look)</option>
+            <option value="bumper">Animated “Coming up next” bumper</option>
+            <option value="lineup">“Up next” lineup card</option></select></Field>
+          <Field label="Break card length (seconds)"><input type="number" min={4} max={120} value={f.break_seconds}
+            onChange={(e) => setF({ ...f, break_seconds: Number(e.target.value) })} /></Field>
+          <Field label="Look (cards and drawn logo)"><select value={f.card_theme} onChange={(e) => setF({ ...f, card_theme: e.target.value })}>
+            {meta.looks.map((l) => <option key={l.key} value={l.key}>{l.label}</option>)}</select></Field>
+        </div>
+        <label className="inline"><input type="checkbox" {...chk("breaks_enabled")} /> {lineup
+          ? "“Up next” card between programmes inside a block" : "“Up next” card before each programme"}</label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Output and catch-up</legend>
+        <div className="fields">
+          <Field label="Stream output" hint="auto remuxes ready files and transcodes the rest"><select value={f.playback_format} onChange={(e) => setF({ ...f, playback_format: e.target.value })}>
+            {meta.formats.map((m) => <option key={m}>{m}</option>)}</select></Field>
+          <Field label="Programme history (catch-up window)"><select value={f.catchup_days} onChange={(e) => setF({ ...f, catchup_days: Number(e.target.value) })}>
+            {meta.retention_choices.map((d) => <option key={d} value={d}>{d} day{d > 1 ? "s" : ""}</option>)}</select></Field>
+          <Field label="Logo URL" hint="an uploaded logo takes precedence"><input type="url" {...txt("logo_url")} /></Field>
+        </div>
+        <label className="inline"><input type="checkbox" {...chk("catchup_enabled")} /> Catch-up and Start Over (nothing is recorded)</label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Discovery rules feeding this channel</legend>
+        <p className="hint">Approved finds from these rules join the channel automatically.</p>
+        <div className="checks">
+          {rules.data?.map((r) => (
+            <label key={r.id} className="inline small"><input type="checkbox" checked={f.rule_ids.includes(r.id)} onChange={(e) =>
+              setF({ ...f, rule_ids: e.target.checked ? [...f.rule_ids, r.id] : f.rule_ids.filter((x) => x !== r.id) })} /> {r.name}</label>
+          ))}
+          {rules.data && !rules.data.length && <span className="small muted">No rules yet.</span>}
+        </div>
+      </fieldset>
+
+      <div className="savebar">
+        <Act className="primary" disabled={!dirty} run={async () => {
+          await api.patch(`/channels/${c.id}`, {
+            name: f.name, tvg_id: f.tvg_id, group_title: f.group_title, logo_url: f.logo_url || null, mode: f.mode, seed: f.seed,
+            repeat_avoid_count: f.repeat_avoid_count, playback_format: f.playback_format, number: f.number ? Number(f.number) : null,
+            fallback_item_id: f.fallback_item_id ? Number(f.fallback_item_id) : null, catchup_days: f.catchup_days, description: f.description || null,
+            enabled: f.enabled, idents_between: f.idents_between, filler_pad: f.filler_pad, catchup_enabled: f.catchup_enabled, rule_ids: f.rule_ids,
+            breaks_enabled: f.breaks_enabled, break_seconds: f.break_seconds, card_theme: f.card_theme, break_style: f.break_style,
+            bump_every_minutes: f.bump_every_minutes,
+          });
+          onSaved();
+        }} ok="Channel saved.">Save changes</Act>
+        {dirty ? <>
+          <button type="button" className="ghost" onClick={() => setF(init())}>Discard</button>
+          <span className="small muted">Unsaved changes</span>
+        </> : <span className="small muted">All changes saved</span>}
       </div>
-      <Field label="Description"><textarea {...txt("description")} /></Field>
-      <label className="inline"><input type="checkbox" {...chk("enabled")} /> Enabled (published in the feeds)</label>
-      <label className="inline"><input type="checkbox" {...chk("breaks_enabled")} /> {f.mode === "lineup"
-        ? "“Up next” card between programmes inside a block" : "“Up next” break card before each programme"}</label>
-      <label className="inline"><input type="checkbox" {...chk("idents_between")} /> Station ident between programmes</label>
-      <label className="inline"><input type="checkbox" {...chk("filler_pad")} /> Pad to block starts with filler</label>
-      <label className="inline"><input type="checkbox" {...chk("catchup_enabled")} /> Catch-up and Start Over (nothing is recorded)</label>
-      <h3>Discovery rules feeding this channel</h3>
-      {rules.data?.map((r) => (
-        <label key={r.id} className="inline small"><input type="checkbox" checked={f.rule_ids.includes(r.id)} onChange={(e) =>
-          setF({ ...f, rule_ids: e.target.checked ? [...f.rule_ids, r.id] : f.rule_ids.filter((x) => x !== r.id) })} /> {r.name}</label>
-      ))}
-      {rules.data && !rules.data.length && <span className="small muted">No rules.</span>}
-      <p><Act className="primary" run={async () => {
-        await api.patch(`/channels/${c.id}`, {
-          name: f.name, tvg_id: f.tvg_id, group_title: f.group_title, logo_url: f.logo_url || null, mode: f.mode, seed: f.seed,
-          repeat_avoid_count: f.repeat_avoid_count, playback_format: f.playback_format, number: f.number ? Number(f.number) : null,
-          fallback_item_id: f.fallback_item_id ? Number(f.fallback_item_id) : null, catchup_days: f.catchup_days, description: f.description || null,
-          enabled: f.enabled, idents_between: f.idents_between, filler_pad: f.filler_pad, catchup_enabled: f.catchup_enabled, rule_ids: f.rule_ids,
-          breaks_enabled: f.breaks_enabled, break_seconds: f.break_seconds, card_theme: f.card_theme, break_style: f.break_style,
-          bump_every_minutes: f.bump_every_minutes,
-        });
-        onSaved();
-      }} ok="Channel saved. Upcoming entries update as content changes; Regenerate to rebuild now.">Save channel</Act></p>
     </div>
   );
 }
@@ -120,7 +194,7 @@ function ItemsPanel({ c, setC }: { c: ChannelDetail; setC: (d: ChannelDetail) =>
   const have = new Set(c.items.map((i) => i.media_item_id));
   return (
     <div className="panel">
-      <h3 style={{ marginTop: 0 }}>Content ({c.items.length})</h3>
+      <div className="panel-head"><h3>Content <span className="muted">({c.items.length})</span></h3></div>
       <div className="scroll">
         <table>
           <thead><tr><th>Pos</th><th>Item</th><th>Role</th><th>Duration</th>{c.mode === "lineup" && <th title="Skip a tape's leader or tail (seconds)">Trim in / out</th>}<th>Airs?</th><th></th></tr></thead>
@@ -254,7 +328,7 @@ function DeletePanel({ c }: { c: ChannelDetail }) {
   const nav = useNavigate();
   const [confirm, setConfirm] = useState("");
   return (
-    <div className="panel">
+    <div className="panel danger">
       <h3 style={{ marginTop: 0 }}>Delete channel</h3>
       <p className="small muted">Removes the channel and its schedule. Catalogue items are untouched.{c.pack_id ? " Its pack is uninstalled too, so you can install it again from Packs." : ""} Type <code>{c.slug}</code> to confirm.</p>
       <div className="row"><input type="text" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
@@ -324,7 +398,7 @@ function RecreatePanel({ c, onDone }: { c: ChannelDetail; onDone: () => void }) 
   const [confirm, setConfirm] = useState("");
   const [clear, setClear] = useState(false);
   return (
-    <div className="panel">
+    <div className="panel danger">
       <h3 style={{ marginTop: 0 }}>Recreate channel</h3>
       <p className="small muted">Starts the channel over from now: a new seed, the upcoming schedule{c.mode === "lineup" ? " and every lineup version" : ""} thrown
         away and a fresh timeline. Aired history stays for catch-up. Viewers reconnect onto the new timeline.
