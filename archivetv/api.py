@@ -131,6 +131,8 @@ class ChannelPatch(BaseModel):
     ad_seconds: int | None = Field(None, ge=0, le=600)
     on_screen: Literal["off", "bug", "bug_next"] | None = None
     signoff: dict | None = Field(None, description='Nightly closedown, e.g. {"start": "02:00", "end": "06:00"}; {} to remove')
+    live_windows: list[dict] | None = Field(None, description='Weekly live windows on a lineup channel, e.g. '
+                                            '[{"days": ["fri"], "start": "20:00", "end": "23:00", "item_id": 7}]; [] to remove')
     rule_ids: list[int] | None = None
 
 
@@ -193,6 +195,7 @@ def channel_out(ch: Channel, s) -> dict:
         "bumps": ch.bumps or [], "voice": ch.voice, "series_run": ch.series_run,
         "ads_channel_id": ch.ads_channel_id, "ad_seconds": ch.ad_seconds or 0, "on_screen": ch.on_screen or "off",
         "signoff": ch.signoff or None,
+        "live_windows": ch.live_windows or [],
         "pack_id": pack.id if (pack := s.scalar(select(ChannelPack).where(ChannelPack.channel_id == ch.id))) else None,
     }
 
@@ -360,6 +363,34 @@ def _clean_signoff(v: dict | None) -> dict | None:
     return {"start": start, "end": end}
 
 
+def _clean_live_windows(s, v: list | None) -> list | None:
+    """Validate weekly live windows: days (mon..sun, none = every day),
+    HH:MM start and end, and an approved live item with an authorised source."""
+    if not v:
+        return None
+    out = []
+    for w in v[:20]:
+        if not isinstance(w, dict):
+            raise HTTPException(400, "each live window must be an object")
+        start, end = str(w.get("start") or ""), str(w.get("end") or "")
+        if not _HHMM.match(start) or not _HHMM.match(end) or start == end:
+            raise HTTPException(400, "live windows need start and end times as HH:MM (24-hour), and they must differ")
+        days = [str(d).lower()[:3] for d in (w.get("days") or [])]
+        if any(d not in lineup.DAYS for d in days):
+            raise HTTPException(400, "live window days are mon, tue, wed, thu, fri, sat or sun")
+        try:
+            item_id = int(w.get("item_id"))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "each live window needs the live item to play (item_id)")
+        if lineup.live_source(s.get(MediaItem, item_id)) is None:
+            raise HTTPException(400, f"item #{item_id} isn't an approved live stream with authorised rights")
+        clean = {"days": list(dict.fromkeys(days)), "start": start, "end": end, "item_id": item_id}
+        if str(w.get("title") or "").strip():
+            clean["title"] = str(w["title"]).strip()[:200]
+        out.append(clean)
+    return out
+
+
 def _channel(s, channel_id: int) -> Channel:
     ch = s.get(Channel, channel_id)
     if ch is None:
@@ -383,11 +414,13 @@ def patch_channel(channel_id: int, body: ChannelPatch):
             changes["bumps"] = lineup.clean_deck(changes["bumps"])
         if "signoff" in changes:
             changes["signoff"] = _clean_signoff(changes["signoff"])
+        if "live_windows" in changes:
+            changes["live_windows"] = _clean_live_windows(s, changes["live_windows"])
         if changes.get("ads_channel_id") is not None:
             if changes["ads_channel_id"] == ch.id or s.get(Channel, changes["ads_channel_id"]) is None:
                 raise HTTPException(400, "ads must come from another existing channel")
         runs_changed = "series_run" in changes and changes["series_run"] != ch.series_run
-        signoff_changed = "signoff" in changes and changes["signoff"] != ch.signoff
+        signoff_changed = any(k in changes and changes[k] != getattr(ch, k) for k in ("signoff", "live_windows"))
         mode_changed = "mode" in changes and changes["mode"] != ch.mode
         breaks_changed = any(k in changes and changes[k] != getattr(ch, k)
                              for k in ("breaks_enabled", "break_seconds", "bump_every_minutes", "bumps", "ads_channel_id", "ad_seconds"))
