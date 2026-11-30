@@ -646,6 +646,29 @@ def channel_lineup(channel_id: int, at: datetime | None = None):
                 "station_bumps": len(lineup.station_deck()), "segments": segs}
 
 
+class BumpDraftIn(BaseModel):
+    count: int = Field(20, ge=1, le=40)
+
+
+@router.post("/channels/{channel_id}/bumps/draft")
+async def draft_bumps(channel_id: int, body: BumpDraftIn | None = None):
+    """Draft bumps in the channel's voice with the AI backend. Nothing is
+    saved: the admin edits the draft and saves it with the channel."""
+    from . import ai
+
+    if not ai.available():
+        raise HTTPException(409, "no AI backend configured (Settings → AI helpers)")
+    with session_scope() as s:
+        ch = _channel(s, channel_id)
+        name, desc, voice = ch.name, ch.description, ch.voice
+        existing = [[sl["text"] for sl in b["slides"]] for b in lineup.clean_deck(ch.bumps)]
+    try:
+        bumps = await ai.draft_bumps(name, desc, voice, (body.count if body else 20), existing)
+    except ai.AIError as e:
+        raise HTTPException(502, f"AI drafting failed: {e}")
+    return {"bumps": bumps, "backend": ai.backend()}
+
+
 class LineupPublishIn(BaseModel):
     reshuffle: bool = False
 

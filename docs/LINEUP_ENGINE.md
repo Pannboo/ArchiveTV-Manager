@@ -126,6 +126,7 @@ programmes:
   much programming. 0 means a bump break after every programme.
 - `breaks_enabled` + `break_seconds`: the up-next card between programmes
   inside a block.
+- `voice`: one line on how the channel talks; AI-drafted bumps follow it.
 - `bumps`: the channel's bump deck,
   `[{"id", "slides": [{"text"}], "date_range"?: ["12-01", "12-26"]}]`.
   Without one, a few station-ID bumps are generated from the channel name.
@@ -133,8 +134,12 @@ programmes:
 - Per item `in_s` / `out_s` trims (channel items), the equivalent of
   `inS`/`outS`.
 
-Packs choose the engine with `"order": "lineup"` and bring `bumps` and
-`bump_every_minutes`. The starter packs use it, except Newsreels, which stays
+Bump breaks published since the closing slide was added end on a **NEXT**
+slide (the coming programme's title and start time, 4.5 s), over a sting
+clip of that programme. Versions published earlier keep their exact timing.
+
+Packs choose the engine with `"order": "lineup"` and bring `bumps`, `voice`,
+`bump_every_minutes` and pinned `tapes`. The starter packs use it, except Newsreels, which stays
 sequential.
 
 ## 3. Channel lifecycle

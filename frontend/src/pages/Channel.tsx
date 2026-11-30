@@ -347,7 +347,8 @@ function LineupPanel({ c, onSaved }: { c: ChannelDetail; onSaved: () => void }) 
   const meta = useMeta();
   const info = useLoad(() => api.get<LineupInfo>(`/channels/${c.id}/lineup`), [c.id]);
   const [deck, setDeck] = useState(deckText(c.bumps));
-  useEffect(() => setDeck(deckText(c.bumps)), [c.id]);
+  const [voice, setVoice] = useState(c.voice ?? "");
+  useEffect(() => { setDeck(deckText(c.bumps)); setVoice(c.voice ?? ""); }, [c.id]);
   const d = info.data;
   return (
     <div className="panel">
@@ -385,11 +386,25 @@ function LineupPanel({ c, onSaved }: { c: ChannelDetail; onSaved: () => void }) 
         </div>
       </>}
       <h4>Channel bumps</h4>
-      <p className="small muted">One bump per paragraph, one slide per line. They air over music at each bump break, followed by a station bump.
+      <p className="small muted">One bump per paragraph, one slide per line. Each bump break plays one of these, then a station bump, then
+        a closing “next” slide, over a darkened clip of the next programme and the channel's music.
         {d?.default_bumps && " This channel is using generated station-ID bumps until you write its own."}</p>
-      <textarea rows={8} value={deck} onChange={(e) => setDeck(e.target.value)} placeholder={"You're watching the late show.\nStay up.\n\nDon't touch that dial."} />
-      <p><Act run={async () => { await api.patch(`/channels/${c.id}`, { bumps: parseDeck(deck) }); onSaved(); info.reload(); }}
-        ok="Bumps saved; they take over at the next segment.">Save bumps</Act></p>
+      <label className="small muted" htmlFor="voice">Channel voice: how the channel talks (guides drafted bumps)</label>
+      <input id="voice" type="text" style={{ width: "100%", marginBottom: 8 }} value={voice} maxLength={600}
+        placeholder="A late-night creature-feature host with a flashlight under the chin…" onChange={(e) => setVoice(e.target.value)} />
+      <textarea rows={10} value={deck} onChange={(e) => setDeck(e.target.value)} placeholder={"You're watching the late show.\nStay up.\n\nDon't touch that dial."} />
+      <div className="actions">
+        <Act className="primary" run={async () => { await api.patch(`/channels/${c.id}`, { bumps: parseDeck(deck), voice: voice || null }); onSaved(); info.reload(); }}
+          ok="Bumps saved; they take over at the next programme.">Save bumps</Act>
+        <Act title="Drafts 20 more bumps in the channel's voice with your AI backend. Nothing is saved until you press Save."
+          run={async () => {
+            if (voice !== (c.voice ?? "")) await api.patch(`/channels/${c.id}`, { voice: voice || null });
+            const r = await api.post<{ bumps: Bump[] }>(`/channels/${c.id}/bumps/draft`, { count: 20 });
+            setDeck((cur) => [cur.trim(), deckText(r.bumps)].filter(Boolean).join("\n\n"));
+            return r;
+          }} ok={(r) => `Drafted ${(r as { bumps: Bump[] }).bumps.length} bumps below. Edit, then save.`}>Draft more with AI</Act>
+        <span className="small muted">{parseDeck(deck).length} bumps</span>
+      </div>
     </div>
   );
 }

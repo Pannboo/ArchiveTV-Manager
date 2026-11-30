@@ -171,6 +171,7 @@ export interface Channel {
   break_style: "auto" | "lineup" | "bumper";
   bump_every_minutes: number;
   bumps: Bump[];
+  voice: string | null;
   pack_id: number | null;
 }
 

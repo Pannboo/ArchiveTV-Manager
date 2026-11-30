@@ -268,7 +268,15 @@ async def run_rule(rule_id: int, interactive: bool = False) -> DiscoveryResult:
             raise ValueError("rule not found")
         provider, kind, query, params, maxr = rule.provider, rule.kind, rule.query, dict(rule.params or {}), rule.max_results
         rule.last_status = "running"
-    res = await run_query(provider, kind, query, params, maxr, rule_id=rule_id, interactive=interactive)
+        preset = None
+        if params.get("pinned"):
+            # A pack's pinned tapes: fetch only the ones not catalogued yet.
+            preset = [MediaRecord(provider=provider, external_id=str(i), title=str(i)) for i in params["pinned"]
+                      if not is_known(s, provider, str(i))]
+    if preset is not None and not preset:
+        res = DiscoveryResult()
+    else:
+        res = await run_query(provider, kind, query, params, maxr, rule_id=rule_id, interactive=interactive, preset=preset)
     with session_scope() as s:
         rule = s.get(DiscoveryRule, rule_id)
         if rule:

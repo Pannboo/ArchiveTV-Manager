@@ -94,6 +94,7 @@ class ChannelIn(BaseModel):
     break_seconds: int = Field(12, ge=4, le=120)
     bump_every_minutes: int = Field(30, ge=0, le=240)
     bumps: list = Field(default_factory=list, description="Lineup bump deck: [{id, slides: [{text}], date_range?}]")
+    voice: str | None = Field(None, max_length=600, description="How the channel talks (guides drafted bumps)")
 
 
 class ChannelPatch(BaseModel):
@@ -119,6 +120,7 @@ class ChannelPatch(BaseModel):
     break_style: Literal["auto", "lineup", "bumper"] | None = None
     bump_every_minutes: int | None = Field(None, ge=0, le=240)
     bumps: list | None = Field(None, description="Lineup bump deck: [{id, slides: [{text}], date_range?}]")
+    voice: str | None = Field(None, max_length=600, description="How the channel talks (guides drafted bumps)")
     rule_ids: list[int] | None = None
 
 
@@ -178,7 +180,7 @@ def channel_out(ch: Channel, s) -> dict:
         "breaks_enabled": bool(ch.breaks_enabled), "break_seconds": ch.break_seconds,
         "card_theme": ch.card_theme or "auto", "break_style": ch.break_style or "auto",
         "bump_every_minutes": ch.bump_every_minutes if ch.bump_every_minutes is not None else 30,
-        "bumps": ch.bumps or [],
+        "bumps": ch.bumps or [], "voice": ch.voice,
         "pack_id": pack.id if (pack := s.scalar(select(ChannelPack).where(ChannelPack.channel_id == ch.id))) else None,
     }
 

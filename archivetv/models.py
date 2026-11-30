@@ -228,6 +228,7 @@ class Channel(Base):
     # programmes (0 = after every programme), and the channel's own bump deck.
     bump_every_minutes: Mapped[int] = mapped_column(Integer, default=30, server_default="30")
     bumps: Mapped[list] = mapped_column(JSON, default=list)
+    voice: Mapped[str | None] = mapped_column(Text)  # how the channel talks: guides AI-drafted bumps
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
     items: Mapped[list["ChannelItem"]] = relationship(

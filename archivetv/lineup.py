@@ -49,6 +49,7 @@ ENGINE = 1
 # Bump timing, in milliseconds.
 SLIDE_MIN, SLIDE_BASE, SLIDE_PER_CHAR = 2500, 1500, 55
 BUMP_INTRO, BUMP_HOLD, BUMP_OUT, BUMP_JOIN = 3500, 1000, 1000, 300
+NEXT_MS = 4500  # the closing "next: <programme>, <time>" slide of a bump break
 CARD_MIN_MS, CARD_MAX_MS = 4000, 120_000
 GRACE_MS = 90_000  # a new version never takes over sooner than this
 MAX_CYCLES = 1_000_000  # guard against a runaway walk
@@ -109,15 +110,18 @@ def slides_ms(slides: list[dict]) -> int:
     return sum(slide_ms(s.get("text", "")) for s in slides)
 
 
-def bump_break_ms(channel_bump: dict, station_bump: dict) -> int:
-    return (BUMP_INTRO + slides_ms(channel_bump["slides"]) + BUMP_HOLD + BUMP_OUT + BUMP_JOIN
+def bump_break_ms(channel_bump: dict, station_bump: dict, next_title: str | None = None) -> int:
+    base = (BUMP_INTRO + slides_ms(channel_bump["slides"]) + BUMP_HOLD + BUMP_OUT + BUMP_JOIN
             + slides_ms(station_bump["slides"]) + BUMP_HOLD + BUMP_OUT)
+    return base + (NEXT_MS if next_title else 0)
 
 
-def bump_layout(channel_bump: dict, station_bump: dict) -> list[tuple[str, float, float, str]]:
+def bump_layout(channel_bump: dict, station_bump: dict, next_title: str | None = None) -> list[tuple[str, float, float, str]]:
     """(text, start s, end s, part) for each slide of a bump break. Each
     half's last slide stays up through the hold that follows it, so the
-    screen is never left empty between the halves."""
+    screen is never left empty between the halves. With ``next_title`` the
+    break closes on a "next" slide naming the programme that follows (it
+    replaces the final fade and runs ``NEXT_MS`` longer)."""
     out: list[tuple[str, float, float, str]] = []
     t = BUMP_INTRO
     for part, bump in (("channel", channel_bump), ("station", station_bump)):
@@ -127,6 +131,8 @@ def bump_layout(channel_bump: dict, station_bump: dict) -> list[tuple[str, float
             out.append((sl.get("text", ""), t / 1000, (t + d + hold) / 1000, part))
             t += d
         t += BUMP_HOLD + BUMP_OUT + (BUMP_JOIN if part == "channel" else 0)
+    if next_title:
+        out.append((next_title, (t - BUMP_OUT) / 1000, (t + NEXT_MS) / 1000, "next"))
     return out
 
 
@@ -223,13 +229,14 @@ class Version:
     block: dict | None = None
     channel_deck: list[dict] = field(default_factory=list)
     station_deck: list[dict] = field(default_factory=list)
+    next_slide: bool = False  # bump breaks close on a "next" slide (versions published since it existed)
     cycles: list[tuple[int, int]] = field(default_factory=list)  # (start ms, length ms) per cycle, built lazily
 
     @classmethod
     def from_row(cls, row: LineupVersion) -> "Version":
         b = row.bumps or {}
         return cls(row.v, list(row.items or []), int(row.epoch_ms), int(row.effective_at_ms), int(row.start_index or 0),
-                   row.block, clean_deck(b.get("channel")), clean_deck(b.get("station")))
+                   row.block, clean_deck(b.get("channel")), clean_deck(b.get("station")), bool(b.get("next")))
 
 
 @dataclass
@@ -245,10 +252,15 @@ class Segment:
     channel_bump: dict | None = None
     station_bump: dict | None = None
     next_item: dict | None = None  # for cards and bumps: the programme that follows
+    closing: str | None = None  # for bumps: the title on the closing "next" slide, if the version has one
 
     @property
     def end_ms(self) -> int:
         return self.start_ms + self.dur_ms
+
+
+def next_title(item: dict | None) -> str | None:
+    return ((item or {}).get("title") or "").strip()[:120] or None
 
 
 def runtime_s(item: dict) -> int:
@@ -304,8 +316,10 @@ def build_cycle(ver: Version, k: int, start_ms: int, slug: str) -> list[Segment]
         cb = deck[deck_pos]
         deck_pos += 1
         sb = spool[int(seeded(f"station-break-{j}-{seed}")() * len(spool))]
-        d = bump_break_ms(cb, sb)
-        out.append(Segment("bump", t, d, ver.v, k, len(out), channel_bump=cb, station_bump=sb, next_item=nxt))
+        closing = next_title(nxt) if ver.next_slide else None
+        d = bump_break_ms(cb, sb, closing)
+        out.append(Segment("bump", t, d, ver.v, k, len(out), channel_bump=cb, station_bump=sb, next_item=nxt,
+                           closing=closing))
         t += d
     return out
 
@@ -471,7 +485,7 @@ def block_config(ch: Channel) -> dict | None:
 
 
 def bump_decks(ch: Channel) -> dict:
-    return {"channel": clean_deck(ch.bumps) or default_channel_deck(ch), "station": list(station_deck())}
+    return {"channel": clean_deck(ch.bumps) or default_channel_deck(ch), "station": list(station_deck()), "next": True}
 
 
 def _signature(items: list[dict], block, bumps) -> str:
@@ -521,7 +535,8 @@ def _new_version(s: Session, ch: Channel, *, reason: str, actor: str, now: datet
     latest = rows[-1] if rows else None
     if latest is not None and not force:
         lv = Version.from_row(latest)
-        if _signature(lv.items, lv.block, {"channel": lv.channel_deck, "station": lv.station_deck}) == _signature(pool, block, bumps):
+        if _signature(lv.items, lv.block, {"channel": lv.channel_deck, "station": lv.station_deck, "next": lv.next_slide}) \
+                == _signature(pool, block, bumps):
             return None
     v = (latest.v if latest else 0) + 1
     if latest is None and reason in ("pool_changed", "publish"):
@@ -683,7 +698,7 @@ def to_entry(ch: Channel, sg: Segment, items: dict[int, MediaItem], start: datet
     return ScheduleEntry(channel_id=ch.id, start=start, end=end, kind=EntryKind.BREAK, title=coming,
                          description=text[:1000] or None,
                          state={"lineup": ref, "card": "bump", "lead": lead, "bump": [cb.get("id"), sb.get("id")],
-                                "slides": [[t_, round(a, 3), round(b, 3), part] for t_, a, b, part in bump_layout(cb, sb)]})
+                                "slides": [[t_, round(a, 3), round(b, 3), part] for t_, a, b, part in bump_layout(cb, sb, sg.closing)]})
 
 
 def in_point(e: ScheduleEntry) -> float:
