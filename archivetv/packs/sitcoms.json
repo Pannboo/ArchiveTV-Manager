@@ -84,5 +84,8 @@
       ]
     }
   ],
-  "voice": "A warm studio warm-up comic who's seen every catchphrase and still laughs at them."
+  "voice": "A warm studio warm-up comic who's seen every catchphrase and still laughs at them.",
+  "ads_from": "old-commercials",
+  "ad_seconds": 120,
+  "on_screen": "bug"
 }

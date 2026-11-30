@@ -160,7 +160,8 @@ def fold_breaks(entries: list[ScheduleEntry]) -> list[tuple[datetime, datetime, 
     """Guide slots: short breaks, idents and fillers fold into the slot before."""
     slots: list[list] = []
     for e in entries:
-        short = e.kind in (EntryKind.IDENT, EntryKind.FILLER, EntryKind.BREAK) and (e.end - e.start).total_seconds() < 120
+        short = (e.kind in (EntryKind.IDENT, EntryKind.FILLER, EntryKind.BREAK) and (e.end - e.start).total_seconds() < 120) \
+                or bool((e.state or {}).get("ad"))  # a lineup's commercial pod belongs to the programme around it
         if short and slots:
             slots[-1][1] = e.end
         else:

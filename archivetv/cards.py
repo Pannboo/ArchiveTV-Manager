@@ -136,6 +136,7 @@ class CardSpec:
     # "slides" style (lineup bump breaks): (text, start s, end s, part) per slide.
     slides: list[tuple[str, float, float, str]] = field(default_factory=list)
     next_time: str = ""  # "slides": when the closing "next" programme starts, e.g. "7.30 PM"
+    half: str | None = None  # "slides": "open"/"close" when a commercial pod splits the bump break
 
 
 # ------------------------------------------------------------------ music
@@ -230,7 +231,7 @@ def bump_card(s: Session, ch: Channel, e: ScheduleEntry) -> CardSpec:
                                                ScheduleEntry.kind == EntryKind.PROGRAMME).order_by(ScheduleEntry.start).limit(1))
     year = (nxt.media_item.publication_date or "")[:4] if nxt is not None and nxt.media_item else None
     card = CardSpec(seed, ch.name, ch.number, ch.name.upper(), [], "", pick_music(seed, ch.slug, year), themes.accent(look, ch),
-                    look, style="slides", slides=slides)
+                    look, style="slides", slides=slides, half=st.get("half"))
     if nxt is not None:
         t, ap = _clock(to_local(nxt.start))
         card.next_time = f"{t} {ap}".strip()
@@ -254,6 +255,12 @@ def break_card(s: Session, ch: Channel, e: ScheduleEntry) -> CardSpec:
 
     if (e.state or {}).get("card") == "bump":
         return bump_card(s, ch, e)
+    if (e.state or {}).get("card") == "signoff":
+        look = themes.for_channel(s, ch)
+        card = CardSpec(str_seed(f"{ch.slug}:signoff"), ch.name, ch.number, ch.name.upper(), [], "", None,
+                        themes.accent(look, ch), look, style="signoff")
+        card.next_time = str((e.state or {}).get("back") or "")
+        return card
 
     upcoming = s.scalars(
         select(ScheduleEntry)
@@ -497,6 +504,8 @@ def render(card: CardSpec, duration: float, offset: float = 0.0, *, drawtext: bo
         return render_bumper(card, duration, offset, drawtext=drawtext, gradients=gradients, rate=rate)
     if card.style == "slides":
         return render_slides(card, duration, offset, drawtext=drawtext, gradients=gradients, rate=rate)
+    if card.style == "signoff":
+        return render_signoff(card, duration, offset, drawtext=drawtext, rate=rate)
     th = card.theme
     rng = random.Random(f"card:{card.seed}")
     rate = rate or []
@@ -690,8 +699,9 @@ def render_slides(card: CardSpec, duration: float, offset: float = 0.0, *, drawt
     if drawtext:
         first = min((a for _, a, _, _ in card.slides), default=full)
         ident = (f"{card.number}  " if card.number is not None else "") + card.channel.upper()
-        v.append(text("ident", _wrap(ident, 18, 2), f"fontsize=96:fontcolor={head}:line_spacing=10:"
-                      f"x=(900-tw)/2:y=(h-th)/2", 0.0, max(0.8, first)))
+        if card.half != "close":  # the second half of a split break carries on without the ident
+            v.append(text("ident", _wrap(ident, 18, 2), f"fontsize=96:fontcolor={head}:line_spacing=10:"
+                          f"x=(900-tw)/2:y=(h-th)/2", 0.0, max(0.8, first)))
         for i, (content, a, b, part) in enumerate(card.slides):
             if part == "next":
                 # The closing slide: a small "NEXT" label, the title, its start time.
@@ -708,7 +718,9 @@ def render_slides(card: CardSpec, duration: float, offset: float = 0.0, *, drawt
             col = ink if part == "channel" else dim
             v.append(text(f"s{i}", body, f"fontsize={size}:fontcolor={col}:line_spacing=12:x=(900-tw)/2:y=(h-th)/2", a, b))
         last = max((b for _, _, b, _ in card.slides), default=0.0)
-        if last < full:
+        if card.half == "open":
+            v.append(text("after", "BACK AFTER THIS", f"fontsize=40:fontcolor={dim}:x=(900-tw)/2:y=h/2+120", max(0.0, last - 1.6), full + 1))
+        elif last < full:
             v.append(text("outro", card.channel.upper(), f"fontsize=72:fontcolor={head}:x=(900-tw)/2:y=(h-th)/2",
                           last, full + 1))
         if card.music is not None:
@@ -718,4 +730,34 @@ def render_slides(card: CardSpec, duration: float, offset: float = 0.0, *, drawt
     graph.append("[panel][bars]overlay=0:0:shortest=1[barred]")
     finish = _finish(th) + [f"trim=0:{d:.3f}", "setpts=PTS-STARTPTS", "format=yuv420p"]
     graph.append("[barred]" + ",".join(finish) + "[v]")
+    return CardRender(inputs, ";".join(graph), work)
+
+
+TONE_SECONDS = 20  # the closedown's test tone, then silence
+
+
+def render_signoff(card: CardSpec, duration: float, offset: float = 0.0, *, drawtext: bool = True,
+                   rate: list[str] | None = None) -> CardRender:
+    """Overnight closedown: colour bars with the station's name and when it
+    comes back, a short 1 kHz tone at the start, then silence."""
+    rate = rate or []
+    d = max(0.1, duration)
+    work = Path(tempfile.mkdtemp(prefix="atv-signoff-"))
+    font = _font(card.theme.font)
+    o = f"{offset:.3f}"
+    inputs = rate + ["-f", "lavfi", "-i", f"smptehdbars=s={WIDTH}x{HEIGHT}:r={FPS}:d={d:.3f}"]
+    inputs += ["-f", "lavfi", "-i", f"aevalsrc=exprs=0.08*sin(2*PI*1000*(t+{o}))*lt(t+{o}\\,{TONE_SECONDS}):c=stereo:s=48000:d={d:.3f}"]
+    v = ["[0:v]format=yuv420p"]
+    if drawtext:
+        def text(name: str, content: str, opts: str) -> str:
+            p = work / f"{name}.txt"
+            p.write_text(content, encoding="utf-8")
+            return f"drawtext=textfile='{_esc_path(str(p))}':expansion=none:{font}:{opts}"
+
+        v.append("drawbox=x=(iw-760)/2:y=250:w=760:h=210:color=black@0.82:t=fill")
+        ident = (f"{card.number}  " if card.number is not None else "") + card.channel.upper()
+        v.append(text("name", _wrap(ident, 24, 1), "fontsize=64:fontcolor=white:x=(w-tw)/2:y=280"))
+        back = f"Closed down. Back at {card.next_time}." if card.next_time else "Closed down for the night."
+        v.append(text("back", back, "fontsize=34:fontcolor=0xd0d0d0:x=(w-tw)/2:y=380"))
+    graph = [",".join(v) + "[v]", "[1:a]aformat=channel_layouts=stereo[a]"]
     return CardRender(inputs, ";".join(graph), work)

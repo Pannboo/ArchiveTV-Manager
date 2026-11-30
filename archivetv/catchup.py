@@ -182,6 +182,8 @@ def start_over_time(s, channel: Channel, now: datetime | None = None) -> datetim
 class CatchupStream(ChannelStream):
     """A single-viewer stream whose clock runs from a past schedule time."""
 
+    on_screen_ok = False  # a replay shows the programme clean (no live bug or "next" strap)
+
     def __init__(self, manager: StreamManager, req: CatchupRequest, protocol: str = "direct", client: str | None = None):
         super().__init__(manager, req.channel_id)
         self.sid = uuid.uuid4().hex

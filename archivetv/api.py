@@ -95,6 +95,11 @@ class ChannelIn(BaseModel):
     bump_every_minutes: int = Field(30, ge=0, le=240)
     bumps: list = Field(default_factory=list, description="Lineup bump deck: [{id, slides: [{text}], date_range?}]")
     voice: str | None = Field(None, max_length=600, description="How the channel talks (guides drafted bumps)")
+    series_run: int | None = Field(None, ge=0, le=12, description="Lineup: episodes per show run (null = about two hours, 0 = off)")
+    ads_channel_id: int | None = Field(None, description="Lineup: channel whose items are the commercials")
+    ad_seconds: int = Field(0, ge=0, le=600, description="Lineup: commercial pod length (0 = none)")
+    on_screen: Literal["off", "bug", "bug_next"] = "off"
+    signoff: dict | None = Field(None, description='Nightly closedown, e.g. {"start": "02:00", "end": "06:00"}')
 
 
 class ChannelPatch(BaseModel):
@@ -121,6 +126,11 @@ class ChannelPatch(BaseModel):
     bump_every_minutes: int | None = Field(None, ge=0, le=240)
     bumps: list | None = Field(None, description="Lineup bump deck: [{id, slides: [{text}], date_range?}]")
     voice: str | None = Field(None, max_length=600, description="How the channel talks (guides drafted bumps)")
+    series_run: int | None = Field(None, ge=0, le=12, description="Lineup: episodes per show run (null = about two hours, 0 = off)")
+    ads_channel_id: int | None = None
+    ad_seconds: int | None = Field(None, ge=0, le=600)
+    on_screen: Literal["off", "bug", "bug_next"] | None = None
+    signoff: dict | None = Field(None, description='Nightly closedown, e.g. {"start": "02:00", "end": "06:00"}; {} to remove')
     rule_ids: list[int] | None = None
 
 
@@ -180,7 +190,9 @@ def channel_out(ch: Channel, s) -> dict:
         "breaks_enabled": bool(ch.breaks_enabled), "break_seconds": ch.break_seconds,
         "card_theme": ch.card_theme or "auto", "break_style": ch.break_style or "auto",
         "bump_every_minutes": ch.bump_every_minutes if ch.bump_every_minutes is not None else 30,
-        "bumps": ch.bumps or [], "voice": ch.voice,
+        "bumps": ch.bumps or [], "voice": ch.voice, "series_run": ch.series_run,
+        "ads_channel_id": ch.ads_channel_id, "ad_seconds": ch.ad_seconds or 0, "on_screen": ch.on_screen or "off",
+        "signoff": ch.signoff or None,
         "pack_id": pack.id if (pack := s.scalar(select(ChannelPack).where(ChannelPack.channel_id == ch.id))) else None,
     }
 
@@ -336,6 +348,18 @@ def create_channel(body: ChannelIn):
         return channel_out(ch, s)
 
 
+_HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def _clean_signoff(v: dict | None) -> dict | None:
+    if not v:
+        return None
+    start, end = str(v.get("start") or ""), str(v.get("end") or "")
+    if not _HHMM.match(start) or not _HHMM.match(end) or start == end:
+        raise HTTPException(400, "signoff needs start and end times as HH:MM (24-hour), and they must differ")
+    return {"start": start, "end": end}
+
+
 def _channel(s, channel_id: int) -> Channel:
     ch = s.get(Channel, channel_id)
     if ch is None:
@@ -357,9 +381,16 @@ def patch_channel(channel_id: int, body: ChannelPatch):
             raise HTTPException(400, "unknown look")
         if "bumps" in changes:
             changes["bumps"] = lineup.clean_deck(changes["bumps"])
+        if "signoff" in changes:
+            changes["signoff"] = _clean_signoff(changes["signoff"])
+        if changes.get("ads_channel_id") is not None:
+            if changes["ads_channel_id"] == ch.id or s.get(Channel, changes["ads_channel_id"]) is None:
+                raise HTTPException(400, "ads must come from another existing channel")
+        runs_changed = "series_run" in changes and changes["series_run"] != ch.series_run
+        signoff_changed = "signoff" in changes and changes["signoff"] != ch.signoff
         mode_changed = "mode" in changes and changes["mode"] != ch.mode
         breaks_changed = any(k in changes and changes[k] != getattr(ch, k)
-                             for k in ("breaks_enabled", "break_seconds", "bump_every_minutes", "bumps"))
+                             for k in ("breaks_enabled", "break_seconds", "bump_every_minutes", "bumps", "ads_channel_id", "ad_seconds"))
         redraw = any(k in changes and changes[k] != getattr(ch, k) for k in ("name", "number", "card_theme"))
         for k, v in changes.items():
             setattr(ch, k, v)
@@ -368,12 +399,19 @@ def patch_channel(channel_id: int, body: ChannelPatch):
             lineup.start(s, ch, actor="admin")  # takes over when the programme on air ends
         elif mode_changed and ch.enabled:
             regenerate(s, ch, actor="admin")
+        elif runs_changed and ch.enabled and ch.mode == ScheduleMode.LINEUP:
+            lineup.publish(s, ch, reason="runs_changed", actor="admin", force=True, reshuffle=True)
         elif breaks_changed and ch.enabled and ch.mode == ScheduleMode.LINEUP:
             lineup.publish(s, ch, reason="breaks_changed", actor="admin")  # takes over at the next boundary
         elif breaks_changed and ch.enabled:
             # Breaks sit between programmes: rebuild what's upcoming (the
             # programme on air now is kept).
             regenerate(s, ch, actor="admin")
+        if signoff_changed and ch.enabled and not mode_changed:
+            if ch.mode == ScheduleMode.LINEUP:
+                lineup.rematerialise(s, ch)
+            else:
+                regenerate(s, ch, actor="admin")
         if (redraw or "logo_url" in changes) and logos.needs_generated(ch):
             try:
                 logos.generate(s, ch)  # keep a drawn logo in step with the name, number and look

@@ -83,7 +83,8 @@ def build_xmltv(s: Session, days: int | None = None, past_hours: float | None = 
         # so the guide stays gap-free without listing every station ident.
         slots: list[list] = []
         for e in entries:
-            short = e.kind in (EntryKind.IDENT, EntryKind.FILLER, EntryKind.BREAK) and (e.end - e.start).total_seconds() < 120
+            short = (e.kind in (EntryKind.IDENT, EntryKind.FILLER, EntryKind.BREAK) and (e.end - e.start).total_seconds() < 120) \
+                or bool((e.state or {}).get("ad"))  # a lineup's commercial pod belongs to the programme around it
             if short and slots:
                 slots[-1][1] = e.end
             else:

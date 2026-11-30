@@ -138,6 +138,11 @@ class PackSpec(BaseModel):
     bump_every_minutes: int = Field(30, ge=0, le=240)  # lineup: a bump break after about this long
     bumps: list = Field(default_factory=list, max_length=200)  # lineup: the channel's bump deck
     voice: str | None = Field(None, max_length=600)  # how the channel talks; guides AI-drafted bumps
+    series_run: int | None = Field(None, ge=0, le=12)  # lineup: episodes per show run (None = about two hours)
+    ads_from: str | None = None  # lineup: commercial pods from this installed pack's channel (e.g. "old-commercials")
+    ad_seconds: int = Field(0, ge=0, le=600)
+    on_screen: Literal["off", "bug", "bug_next"] = "off"
+    signoff: dict | None = None  # {"start": "02:00", "end": "06:00"}
     policy: PackPolicy = PackPolicy.INBOX
     target_hours: float = Field(100, ge=1, le=10000)
     refresh_days: int = Field(7, ge=1, le=90)  # weekly freshness: re-check, look for new uploads, rotate
@@ -306,6 +311,13 @@ def install(s: Session, spec: PackSpec, *, theme_check: bool = False, actor: str
     ch.bump_every_minutes = spec.bump_every_minutes
     if spec.voice and not ch.voice:
         ch.voice = spec.voice
+    if pack.id is None or not pack.spec:
+        # A new install takes the file's presentation choices; an upgrade keeps the admin's.
+        ch.series_run = spec.series_run
+        ch.on_screen = spec.on_screen
+        ch.signoff = spec.signoff or None
+        ch.ad_seconds = spec.ad_seconds
+    link_ads(s, pack, spec, ch)
     if spec.bumps and (pack.id is None or not pack.spec or not ch.bumps):
         from .lineup import clean_deck
 
@@ -345,6 +357,15 @@ def install(s: Session, spec: PackSpec, *, theme_check: bool = False, actor: str
         log.warning("could not draw a logo for %s: %s", ch.slug, e)
     audit(s, None, "pack_upgrade" if upgrade else "pack_install", f"{spec.id} v{spec.version} -> channel {ch.slug}", actor)
     return pack
+
+
+def link_ads(s: Session, pack: ChannelPack, spec: PackSpec, ch: Channel) -> None:
+    """Take commercials from the pack named in ``ads_from`` once it is
+    installed (an admin's own choice of ads channel is kept)."""
+    if spec.ads_from and not ch.ads_channel_id:
+        src = s.scalar(select(ChannelPack).where(ChannelPack.key == spec.ads_from))
+        if src is not None and src.channel_id and src.channel_id != ch.id:
+            ch.ads_channel_id = src.channel_id
 
 
 def uninstall(s: Session, pack: ChannelPack, *, disable_channel: bool = False, actor: str = "admin") -> None:
@@ -646,6 +667,8 @@ async def fill_pack(pack_id: int, force: bool = False) -> dict:
         pack = s.get(ChannelPack, pack_id)
         if pack is None or not pack.enabled or pack.channel is None:
             return {"skipped": "disabled"}
+        if pack.spec:
+            link_ads(s, pack, parse_spec(pack.spec), pack.channel)  # the ads pack may have been installed since
         hours = playable_hours(s, pack.channel)
         due = pack.last_fill_at is None or now - pack.last_fill_at >= (FULL_RECHECK if hours >= pack.target_hours else FILL_INTERVAL)
         if not force and not due:

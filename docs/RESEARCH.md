@@ -47,18 +47,19 @@ project pre-renders vanity cards and channel-logo clips as filler videos.
 | Fallback when nothing can air | ErsatzTV fallback filler | off-air card, or a chosen fallback programme |
 | Pre-rendered vs live graphics | ErsatzTV-Filler renders files | ArchiveTV draws cards live in FFmpeg, so nothing is stored and they always show the real schedule |
 
+Built since this list was first written:
+
+- **Show runs:** spelunkr's way of programming series (see LINEUP_ENGINE.md).
+- **Commercial pods:** decade-matched ads, sliced from long reels (spelunkr).
+- **Channel bug and "next" lower third:** ErsatzTV-style graphics as a
+  per-channel option.
+- **Overnight closedown:** colour bars and a tone (FieldStation42's sign-offs).
+
 ## Ideas not built yet
 
-- **Channel bug:** a small logo watermark over programmes (ErsatzTV). It
-  needs programmes transcoded rather than remuxed, so it should be a
-  per-channel option.
-- **"Next" lower third:** a strap over the last minute of a programme. It
-  needs the same transcode as the channel bug.
 - **Guide channel:** an IPTV channel that is the programme guide
   (FieldStation42's guide preview), rendered like the cards.
-- **Sign-off and off-air hours:** a channel that "closes down" overnight
-  with an anthem-style card and test pattern (FieldStation42).
 - **Mid-roll breaks** for long films, at natural pauses (Tunarr, ErsatzTV).
-- **Commercial slices:** short ads cut from archived broadcast tapes,
-  matched to the programme's decade (spelunkr), drawn from the Old
-  Commercials pack.
+- **"Rewind" channels:** whole off-air recordings with their original ads
+  (spelunkr). They need an `offAir` flag so the channel doesn't add pods of
+  its own over them.

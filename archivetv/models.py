@@ -229,6 +229,16 @@ class Channel(Base):
     bump_every_minutes: Mapped[int] = mapped_column(Integer, default=30, server_default="30")
     bumps: Mapped[list] = mapped_column(JSON, default=list)
     voice: Mapped[str | None] = mapped_column(Text)  # how the channel talks: guides AI-drafted bumps
+    # Lineup: episodes of a show per run (None = about two hours' worth, 0 = no runs).
+    series_run: Mapped[int | None] = mapped_column(Integer)
+    # Lineup: commercial pods drawn from another channel's items, about this long (0 = none).
+    ads_channel_id: Mapped[int | None] = mapped_column(
+        ForeignKey("channels.id", ondelete="SET NULL", use_alter=True, name="fk_channels_ads_channel_id"))
+    ad_seconds: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # Graphics over programmes: "off", "bug" (logo watermark) or "bug_next" (plus a "next" strap). Transcodes.
+    on_screen: Mapped[str] = mapped_column(String(16), default="off", server_default="off")
+    # Nightly closedown: {"start": "02:00", "end": "06:00"} in the display timezone, or None.
+    signoff: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
     items: Mapped[list["ChannelItem"]] = relationship(

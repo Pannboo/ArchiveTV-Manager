@@ -70,11 +70,13 @@ export default function ChannelPage() {
 
 const EDITABLE = ["name", "tvg_id", "group_title", "logo_url", "mode", "seed", "repeat_avoid_count", "playback_format", "number",
   "fallback_item_id", "catchup_days", "description", "enabled", "idents_between", "filler_pad", "catchup_enabled", "rule_ids",
-  "breaks_enabled", "break_seconds", "card_theme", "break_style", "bump_every_minutes"] as const;
+  "breaks_enabled", "break_seconds", "card_theme", "break_style", "bump_every_minutes", "series_run", "ads_channel_id",
+  "ad_seconds", "on_screen", "signoff"] as const;
 
 function SettingsForm({ c, onSaved }: { c: ChannelDetail; onSaved: () => void }) {
   const meta = useMeta();
   const rules = useLoad(() => api.get<Rule[]>("/discovery/rules"), []);
+  const others = useLoad(() => api.get<{ id: number; name: string; number: number | null }[]>("/channels"), []);
   const init = () => ({ ...c, number: c.number?.toString() ?? "", logo_url: c.logo_url ?? "", description: c.description ?? "",
     fallback_item_id: c.fallback_item_id?.toString() ?? "", card_theme: c.card_theme ?? "auto" });
   const [f, setF] = useState(init);
@@ -105,11 +107,26 @@ function SettingsForm({ c, onSaved }: { c: ChannelDetail; onSaved: () => void })
         <p className="hint">{MODE_HELP[f.mode] ?? ""}</p>
         <div className="fields">
           <Field label="Mode"><select value={f.mode} onChange={(e) => setF({ ...f, mode: e.target.value })}>{meta.modes.map((m) => <option key={m}>{m}</option>)}</select></Field>
-          {lineup ? (
+          {lineup ? (<>
             <Field label="Bump break after about (minutes)" hint="0 = a bump after every programme">
               <input type="number" min={0} max={240} value={f.bump_every_minutes}
                 onChange={(e) => setF({ ...f, bump_every_minutes: Number(e.target.value) })} /></Field>
-          ) : <>
+            <Field label="Episodes of a show in a row" hint="TV shows play in runs, like cable stripping them">
+              <select value={f.series_run == null ? "auto" : String(f.series_run)}
+                onChange={(e) => setF({ ...f, series_run: e.target.value === "auto" ? null : Number(e.target.value) })}>
+                <option value="auto">Automatic (about two hours)</option>
+                <option value="0">Off: mix episodes freely</option>
+                {[2, 3, 4, 5, 6, 8, 10].map((n) => <option key={n} value={n}>{n} episodes</option>)}
+              </select></Field>
+            <Field label="Commercials from" hint="another channel's items become ad pods inside bump breaks">
+              <select value={f.ads_channel_id ?? ""} onChange={(e) => setF({ ...f, ads_channel_id: e.target.value ? Number(e.target.value) : null,
+                ad_seconds: e.target.value && !f.ad_seconds ? 120 : f.ad_seconds })}>
+                <option value="">No commercials</option>
+                {others.data?.filter((o) => o.id !== c.id).map((o) => <option key={o.id} value={o.id}>{o.number != null ? `${o.number} ` : ""}{o.name}</option>)}
+              </select></Field>
+            {f.ads_channel_id != null && <Field label="Commercial pod length (seconds)" hint="at most one pod per 20 minutes">
+              <input type="number" min={15} max={600} value={f.ad_seconds} onChange={(e) => setF({ ...f, ad_seconds: Number(e.target.value) })} /></Field>}
+          </>) : <>
             <Field label="Shuffle seed"><input type="text" {...txt("seed")} /></Field>
             <Field label="Avoid repeating the last N programmes"><input type="number" min={0} value={f.repeat_avoid_count}
               onChange={(e) => setF({ ...f, repeat_avoid_count: Number(e.target.value) })} /></Field>
@@ -135,6 +152,12 @@ function SettingsForm({ c, onSaved }: { c: ChannelDetail; onSaved: () => void })
             onChange={(e) => setF({ ...f, break_seconds: Number(e.target.value) })} /></Field>
           <Field label="Look (cards and drawn logo)"><select value={f.card_theme} onChange={(e) => setF({ ...f, card_theme: e.target.value })}>
             {meta.looks.map((l) => <option key={l.key} value={l.key}>{l.label}</option>)}</select></Field>
+          <Field label="On-screen graphics" hint="drawn over programmes; they are re-encoded instead of passed through">
+            <select value={f.on_screen} onChange={(e) => setF({ ...f, on_screen: e.target.value as ChannelDetail["on_screen"] })}>
+              <option value="off">None</option>
+              <option value="bug">Logo in the corner</option>
+              <option value="bug_next">Logo, and a “next” strap in the last minute</option>
+            </select></Field>
         </div>
         <label className="inline"><input type="checkbox" {...chk("breaks_enabled")} /> {lineup
           ? "“Up next” card between programmes inside a block" : "“Up next” card before each programme"}</label>
@@ -150,6 +173,18 @@ function SettingsForm({ c, onSaved }: { c: ChannelDetail; onSaved: () => void })
           <Field label="Logo URL" hint="an uploaded logo takes precedence"><input type="url" {...txt("logo_url")} /></Field>
         </div>
         <label className="inline"><input type="checkbox" {...chk("catchup_enabled")} /> Catch-up and Start Over (nothing is recorded)</label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Overnight closedown</legend>
+        <p className="hint">The channel signs off after the programme running at the start time, shows colour bars, and comes back with
+          the first programme at or after the end time ({meta.timezone}).</p>
+        <label className="inline"><input type="checkbox" checked={!!f.signoff}
+          onChange={(e) => setF({ ...f, signoff: e.target.checked ? { start: "02:00", end: "06:00" } : null })} /> Close down overnight</label>
+        {f.signoff && <div className="fields" style={{ marginTop: 8 }}>
+          <Field label="Signs off from"><input type="time" value={f.signoff.start} onChange={(e) => setF({ ...f, signoff: { ...f.signoff!, start: e.target.value } })} /></Field>
+          <Field label="Back on air at"><input type="time" value={f.signoff.end} onChange={(e) => setF({ ...f, signoff: { ...f.signoff!, end: e.target.value } })} /></Field>
+        </div>}
       </fieldset>
 
       <fieldset>
@@ -172,7 +207,8 @@ function SettingsForm({ c, onSaved }: { c: ChannelDetail; onSaved: () => void })
             fallback_item_id: f.fallback_item_id ? Number(f.fallback_item_id) : null, catchup_days: f.catchup_days, description: f.description || null,
             enabled: f.enabled, idents_between: f.idents_between, filler_pad: f.filler_pad, catchup_enabled: f.catchup_enabled, rule_ids: f.rule_ids,
             breaks_enabled: f.breaks_enabled, break_seconds: f.break_seconds, card_theme: f.card_theme, break_style: f.break_style,
-            bump_every_minutes: f.bump_every_minutes,
+            bump_every_minutes: f.bump_every_minutes, series_run: f.series_run, ads_channel_id: f.ads_channel_id,
+            ad_seconds: f.ad_seconds, on_screen: f.on_screen, signoff: f.signoff ?? {},
           });
           onSaved();
         }} ok="Channel saved.">Save changes</Act>
@@ -368,7 +404,9 @@ function LineupPanel({ c, onSaved }: { c: ChannelDetail; onSaved: () => void }) 
             {d.segments.slice(0, 16).map((s, i) => (
               <tr key={i} className={s.kind === "video" ? "" : "muted"}>
                 <td className="small">{fmtTime(s.start, meta.timezone, "time")}</td>
-                <td>{s.kind === "video" ? s.title : s.kind === "bump" ? <Chip>bump {s.bump?.[0]}</Chip> : <Chip>up next</Chip>}</td>
+                <td>{s.kind === "video" ? s.title : s.kind === "ad" ? <span className="muted">Commercial: {s.title}</span>
+                  : s.kind === "up-next" ? <Chip>up next</Chip>
+                  : <Chip>{s.kind === "bump-open" ? "bump, then commercials" : s.kind === "bump-close" ? "back: station bump" : `bump ${s.bump?.[0] ?? ""}`}</Chip>}</td>
                 <td className="small">{fmtDur(s.seconds)}</td>
               </tr>
             ))}

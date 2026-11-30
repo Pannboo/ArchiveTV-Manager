@@ -172,6 +172,11 @@ export interface Channel {
   bump_every_minutes: number;
   bumps: Bump[];
   voice: string | null;
+  series_run: number | null;
+  ads_channel_id: number | null;
+  ad_seconds: number;
+  on_screen: "off" | "bug" | "bug_next";
+  signoff: { start: string; end: string } | null;
   pack_id: number | null;
 }
 
@@ -186,7 +191,7 @@ export interface LineupInfo {
   channel_bumps: Bump[];
   default_bumps: boolean;
   station_bumps: number;
-  segments: { kind: "video" | "up-next" | "bump"; v: number; cycle: number; start: string; seconds: number; item: number | null;
+  segments: { kind: "video" | "up-next" | "bump" | "bump-open" | "ad" | "bump-close"; v: number; cycle: number; start: string; seconds: number; item: number | null;
     title: string | null; bump: [string, string] | null }[];
 }
 

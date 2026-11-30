@@ -78,6 +78,25 @@ a track) comes from a small 32-bit PRNG seeded by a string hash of
 `"<channel>-<what>-<break index>-<version>.<cycle>"`. Given the same versions
 and clock, every client builds byte-for-byte the same timeline.
 
+### TV shows and "blocks"
+
+Spelunkr's blocks aren't tied to the time of day. They come from how each
+running order is *arranged*. Measured across its series channels:
+
+| Channel type | How shows are arranged |
+|---|---|
+| Half-hour cartoons and anime | runs of **5** episodes of one show, then a run of another |
+| Short kids' shows | runs of **2** |
+| Hour-long dramas | runs of **3** |
+| One-series channels (painting, MST3K) | one long run in broadcast order |
+| Between runs | standalone films and whole off-air recordings (`offAir`, ads included) |
+
+Each show plays in episode order across its runs, so the next run carries on
+where the last one stopped, the way cable "stripped" a show. Items name
+their show with a `show` field or a "Show: Episode" title. The guide labels
+channels of short films "… Marathon", which I take to mean it groups them
+when cells get too small to label. I couldn't confirm that from their code.
+
 ## 2. What ArchiveTV does differently: IPTV playout
 
 An IPTV client (Dispatcharr, TiviMate, VLC) can't run that arithmetic. It
@@ -138,8 +157,42 @@ Bump breaks published since the closing slide was added end on a **NEXT**
 slide (the coming programme's title and start time, 4.5 s), over a sting
 clip of that programme. Versions published earlier keep their exact timing.
 
+**Show runs.** A version's running order groups each show's episodes into
+runs, in episode order (season, episode, air date), alternating with other
+shows' runs and with films. The same show never runs twice in a row while
+another is available, and a new episode slots in straight after its
+predecessor. The run length is `series_run` on the channel: unset means
+about two hours of episodes (five half-hour cartoons, three hour-long
+dramas), and 0 turns runs off. The show comes from the catalogue's
+`series` (filled by AI enrichment) or a "Show: Episode" title.
+
+**Commercial pods.** With `ads_channel_id` (another channel, such as an Old
+Commercials pack) and `ad_seconds`, a bump break splits in two around a pod
+of commercials, at most once per 20 minutes of programmes:
+
+1. the channel's half (ident and channel slides, then "BACK AFTER THIS")
+2. the pod
+3. the station's half (station slides, then the NEXT slide)
+
+Ads are matched to the next programme's decade (or the decade either side),
+don't repeat within a cycle while others are left, and long reels give a
+pod-length slice at a seeded point. Guides fold pods into the programme
+around them.
+
+**On-screen graphics.** `on_screen` = `bug` draws the channel logo in the
+corner of programmes; `bug_next` also shows a "NEXT  title · time" strap
+over the last minute. Programmes are then re-encoded rather than passed
+through, and catch-up replays stay clean.
+
+**Overnight closedown.** `signoff` = `{"start": "02:00", "end": "06:00"}`
+(display timezone). The channel closes after the programme running at the
+start time, shows colour bars with "Closed down. Back at …" and a short
+tone, and signs on with the first programme at or after the end time. The
+lineup's clock keeps running underneath.
+
 Packs choose the engine with `"order": "lineup"` and bring `bumps`, `voice`,
-`bump_every_minutes` and pinned `tapes`. The starter packs use it, except Newsreels, which stays
+`bump_every_minutes`, pinned `tapes`, `series_run`, `ads_from` (an installed
+pack's key, e.g. `"old-commercials"`), `ad_seconds`, `on_screen` and `signoff`. The starter packs use it, except Newsreels, which stays
 sequential.
 
 ## 3. Channel lifecycle

@@ -50,6 +50,7 @@ ENGINE = 1
 SLIDE_MIN, SLIDE_BASE, SLIDE_PER_CHAR = 2500, 1500, 55
 BUMP_INTRO, BUMP_HOLD, BUMP_OUT, BUMP_JOIN = 3500, 1000, 1000, 300
 NEXT_MS = 4500  # the closing "next: <programme>, <time>" slide of a bump break
+AD_GAP_MS = 20 * 60_000  # at most one commercial pod per 20 minutes of programmes
 CARD_MIN_MS, CARD_MAX_MS = 4000, 120_000
 GRACE_MS = 90_000  # a new version never takes over sooner than this
 MAX_CYCLES = 1_000_000  # guard against a runaway walk
@@ -134,6 +135,17 @@ def bump_layout(channel_bump: dict, station_bump: dict, next_title: str | None =
     if next_title:
         out.append((next_title, (t - BUMP_OUT) / 1000, (t + NEXT_MS) / 1000, "next"))
     return out
+
+
+def split_layout(channel_bump: dict, station_bump: dict, next_title: str | None = None):
+    """A bump break cut in two around a commercial pod: (open slides, open
+    ms, close slides, close ms), each half's times from its own start. The
+    halves add up to ``bump_break_ms``."""
+    open_ms = BUMP_INTRO + slides_ms(channel_bump["slides"]) + BUMP_HOLD + BUMP_OUT
+    full = bump_layout(channel_bump, station_bump, next_title)
+    first = [x for x in full if x[3] == "channel"]
+    rest = [(t, a - open_ms / 1000, b - open_ms / 1000, p) for t, a, b, p in full if p != "channel"]
+    return first, open_ms, rest, bump_break_ms(channel_bump, station_bump, next_title) - open_ms
 
 
 _MD = re.compile(r"^\d{2}-\d{2}$")
@@ -230,13 +242,15 @@ class Version:
     channel_deck: list[dict] = field(default_factory=list)
     station_deck: list[dict] = field(default_factory=list)
     next_slide: bool = False  # bump breaks close on a "next" slide (versions published since it existed)
+    ads: dict | None = None  # commercial pods: {"items": [...], "seconds": n, "gap_ms": n}
     cycles: list[tuple[int, int]] = field(default_factory=list)  # (start ms, length ms) per cycle, built lazily
 
     @classmethod
     def from_row(cls, row: LineupVersion) -> "Version":
         b = row.bumps or {}
         return cls(row.v, list(row.items or []), int(row.epoch_ms), int(row.effective_at_ms), int(row.start_index or 0),
-                   row.block, clean_deck(b.get("channel")), clean_deck(b.get("station")), bool(b.get("next")))
+                   row.block, clean_deck(b.get("channel")), clean_deck(b.get("station")), bool(b.get("next")),
+                   b.get("ads") if isinstance(b.get("ads"), dict) and b["ads"].get("items") else None)
 
 
 @dataclass
@@ -261,6 +275,51 @@ class Segment:
 
 def next_title(item: dict | None) -> str | None:
     return ((item or {}).get("title") or "").strip()[:120] or None
+
+
+def _decade(year) -> int | None:
+    try:
+        y = int(str(year)[:4])
+    except (TypeError, ValueError):
+        return None
+    return y // 10 * 10 if 1880 <= y <= 2100 else None
+
+
+def pick_pod(ads: dict, key: str, near_year, used: set) -> list[dict]:
+    """Commercials for one pod: from the programme's decade when there are
+    any, else the decade either side, else any; no repeats within a cycle
+    until the pool runs out. A long reel gives a pod-length slice at a
+    seeded point (archived commercial tapes are mostly long compilations)."""
+    target = max(15, int(ads.get("seconds") or 120))
+    pool = [a for a in ads["items"] if a.get("duration")]
+    dec = _decade(near_year)
+    if dec is not None:
+        for span in (0, 10):
+            near = [a for a in pool if (d := _decade(a.get("year"))) is not None and abs(d - dec) <= span]
+            if near:
+                pool = near
+                break
+    fresh = [a for a in pool if a["id"] not in used] or pool
+    r = seeded(key)
+    out: list[dict] = []
+    total = 0
+    for a in shuffled(fresh, key):
+        dur = int(a["duration"])
+        if dur > target * 1.5:
+            if out:
+                continue
+            start = int(r() * max(1, dur - target))
+            out.append({**a, "duration": target, "in_s": int(a.get("in_s", 0)) + start})
+            used.add(a["id"])
+            break
+        if total + dur > target * 1.5 and out:
+            continue
+        out.append(dict(a))
+        used.add(a["id"])
+        total += dur
+        if total >= target * 0.8:
+            break
+    return out
 
 
 def runtime_s(item: dict) -> int:
@@ -289,12 +348,16 @@ def build_cycle(ver: Version, k: int, start_ms: int, slug: str) -> list[Segment]
     t, in_block = start_ms, 0
     deck: list[dict] = []
     deck_pos, deck_round = 0, 0
+    ads = ver.ads
+    gap = int((ads or {}).get("gap_ms") or AD_GAP_MS)
+    since_pod, used_ads = 0, set()
     for h, it in enumerate(items):
         j = first + h
         d = runtime_s(it) * 1000
         out.append(Segment("video", t, d, ver.v, k, len(out), item=it, item_index=j))
         t += d
         in_block += d
+        since_pod += d
         last = h == len(items) - 1
         nxt = items[h + 1] if not last else ver.items[0]
         if card_ms > 0 and length_ms > 0 and not last and in_block < length_ms:
@@ -317,6 +380,24 @@ def build_cycle(ver: Version, k: int, start_ms: int, slug: str) -> list[Segment]
         deck_pos += 1
         sb = spool[int(seeded(f"station-break-{j}-{seed}")() * len(spool))]
         closing = next_title(nxt) if ver.next_slide else None
+        pod = pick_pod(ads, f"{slug}-ads-{seed}-{j}", nxt.get("year") or it.get("year"), used_ads) \
+            if ads and since_pod >= gap else []
+        if pod:
+            # Spelunkr-style break: the channel's half, the commercials, then
+            # the station's half closing on what's next.
+            since_pod = 0
+            _, open_ms, _, close_ms = split_layout(cb, sb, closing)
+            out.append(Segment("bump-open", t, open_ms, ver.v, k, len(out), channel_bump=cb, station_bump=sb,
+                               next_item=nxt, closing=closing))
+            t += open_ms
+            for ad in pod:
+                ad_ms = int(ad["duration"]) * 1000
+                out.append(Segment("ad", t, ad_ms, ver.v, k, len(out), item=ad, next_item=nxt))
+                t += ad_ms
+            out.append(Segment("bump-close", t, close_ms, ver.v, k, len(out), channel_bump=cb, station_bump=sb,
+                               next_item=nxt, closing=closing))
+            t += close_ms
+            continue
         d = bump_break_ms(cb, sb, closing)
         out.append(Segment("bump", t, d, ver.v, k, len(out), channel_bump=cb, station_bump=sb, next_item=nxt,
                            closing=closing))
@@ -448,29 +529,132 @@ def manifest_items(s: Session, ch: Channel) -> list[dict]:
         year = (item.publication_date or "")[:4]
         if year.isdigit():
             d["year"] = year
+        show = series_of(item.series, item.title)
+        if show:
+            d["series"] = show
+            if item.season is not None:
+                d["season"] = item.season
+            if item.episode is not None:
+                d["episode"] = item.episode
+            if item.publication_date:
+                d["date"] = item.publication_date[:10]
         out.append(d)
     return out
 
 
-def _order(ch: Channel, pool: list[dict], prev: Version | None, v: int, positions: bool = True) -> list[dict]:
-    """Running order for a new version. The first follows the channel's item
-    positions when an admin set them (``positions``), else a seeded shuffle.
-    Later, items already on air keep their order and new finds are spread
-    through it at seeded positions (so a new tape turns up within the
-    rotation rather than all at the end)."""
+_SHOW_PREFIX = re.compile(r"^(.{2,60}?):\s+\S")
+RUN_TARGET_S = 2 * 3600  # an automatic show run lasts about two hours
+RUN_MIN, RUN_MAX = 2, 6
+
+
+def series_of(series: str | None, title: str | None) -> str | None:
+    """The show an item belongs to: its catalogue series, else a
+    "<Show>: <episode>" title prefix."""
+    if series and series.strip():
+        return series.strip()[:120]
+    m = _SHOW_PREFIX.match(title or "")
+    return m.group(1).strip() if m else None
+
+
+def _episode_key(d: dict) -> tuple:
+    return (d.get("season") or 0, d.get("episode") or 0, d.get("date") or "", d.get("title") or "", d["id"])
+
+
+def run_length(ch: Channel, episodes: list[dict]) -> int:
+    """Episodes per show run: the channel's setting, or about two hours'
+    worth (five half-hour cartoons, three hour-long dramas)."""
+    fixed = getattr(ch, "series_run", None)
+    if fixed is not None:
+        return max(0, int(fixed))
+    avg = sum(d["duration"] for d in episodes) / max(1, len(episodes))
+    return max(RUN_MIN, min(RUN_MAX, round(RUN_TARGET_S / max(60, avg))))
+
+
+def _runs_and_singles(ch: Channel, pool: list[dict]) -> tuple[dict[str, list[list[dict]]], list[dict]]:
+    by_show: dict[str, list[dict]] = {}
+    singles: list[dict] = []
+    for d in pool:
+        (by_show.setdefault(d["series"], []) if d.get("series") else singles).append(d)
+    runs: dict[str, list[list[dict]]] = {}
+    for show, eps in by_show.items():
+        n = run_length(ch, eps)
+        if len(eps) < 2 or n <= 1:
+            singles.extend(eps)
+            continue
+        eps.sort(key=_episode_key)
+        runs[show] = [eps[i:i + n] for i in range(0, len(eps), n)]
+    return runs, singles
+
+
+def _interleave(seqs: list[list[list[dict]]], key: str) -> list[dict]:
+    """Merge sequences of units (show runs, single films) into one order:
+    each sequence keeps its own order, picks are weighted by what's left so
+    every show is spread across the rotation, and the same show never runs
+    twice in a row while another is available."""
+    r = seeded(key)
+    seqs = [list(q) for q in seqs if q]
+    out: list[dict] = []
+    last = -1
+    while seqs:
+        pool = [i for i in range(len(seqs)) if i != last] or [0]
+        weights = [len(seqs[i]) for i in pool]
+        x = r() * sum(weights)
+        pick = pool[-1]
+        for i, w in zip(pool, weights):
+            if x < w:
+                pick = i
+                break
+            x -= w
+        out.extend(seqs[pick].pop(0))
+        if not seqs[pick]:
+            seqs.pop(pick)
+            last = -1 if pick == last else (last - 1 if pick < last else last)
+        else:
+            last = pick
+    return out
+
+
+def _order(ch: Channel, pool: list[dict], prev: Version | None, v: int, positions: bool = True,
+           salt: str = "order") -> list[dict]:
+    """Running order for a new version.
+
+    The first follows the channel's item positions when an admin set them
+    (``positions``). Otherwise TV shows play in *runs*, the way cable stripped
+    them: a few episodes of one show in episode order, then another show's
+    run, with films and one-offs between; the next run of a show carries on
+    where the last stopped (``series_run`` episodes, or about two hours).
+
+    Later versions keep the order already on air. A new episode slots in
+    straight after its show's previous episode; other new finds are spread
+    through the rotation at seeded positions (a new tape turns up within it
+    rather than all at the end)."""
     by_id = {d["id"]: d for d in pool}
     if prev is None:
         if positions and any(d.get("pos") for d in pool):
-            base = sorted(pool, key=lambda d: (d.get("pos") or 0, d["id"]))
-        else:
-            base = shuffled(sorted(pool, key=lambda d: d["id"]), f"{ch.seed}:{ch.slug}:order")
-        return base
+            return sorted(pool, key=lambda d: (d.get("pos") or 0, d["id"]))
+        base = sorted(pool, key=lambda d: d["id"])
+        runs, singles = _runs_and_singles(ch, base)
+        if not runs:
+            return shuffled(base, f"{ch.seed}:{ch.slug}:{salt}")
+        seqs = [runs[k] for k in sorted(runs)] + [[[d]] for d in shuffled(singles, f"{ch.seed}:{salt}:singles")]
+        return _interleave(seqs, f"{ch.seed}:{ch.slug}:{salt}")
     order = [by_id[d["id"]] for d in prev.items if d["id"] in by_id]
     kept = {d["id"] for d in order}
-    new = shuffled(sorted((d for d in pool if d["id"] not in kept), key=lambda d: d["id"]), f"{ch.seed}:{v}:new")
+    new = sorted((d for d in pool if d["id"] not in kept), key=lambda d: d["id"])
+    loose: list[dict] = []
+    for d in sorted(new, key=_episode_key):
+        show = d.get("series")
+        before = [i for i, o in enumerate(order) if show and o.get("series") == show and _episode_key(o) < _episode_key(d)]
+        if before:
+            order.insert(before[-1] + 1, d)  # right after the show's previous episode
+        else:
+            loose.append(d)
     r = seeded(f"{ch.seed}:{v}:place")
-    for d in new:
-        order.insert(int(r() * (len(order) + 1)), d)
+    runs, singles = _runs_and_singles(ch, loose)
+    units = [run for k in sorted(runs) for run in runs[k]] + [[d] for d in singles]
+    for unit in shuffled(units, f"{ch.seed}:{v}:new"):
+        at = int(r() * (len(order) + 1))
+        order[at:at] = unit
     return order
 
 
@@ -486,6 +670,21 @@ def block_config(ch: Channel) -> dict | None:
 
 def bump_decks(ch: Channel) -> dict:
     return {"channel": clean_deck(ch.bumps) or default_channel_deck(ch), "station": list(station_deck()), "next": True}
+
+
+def ad_config(s: Session, ch: Channel) -> dict | None:
+    """Commercial pods for this channel: the schedulable programmes of its
+    ads channel (e.g. an Old Commercials pack), with trims and years."""
+    if not ch.ad_seconds or not ch.ads_channel_id or ch.ads_channel_id == ch.id:
+        return None
+    src = s.get(Channel, ch.ads_channel_id)
+    if src is None:
+        return None
+    items = [{k: d[k] for k in ("id", "source_id", "duration", "year", "in_s", "title") if k in d}
+             for d in manifest_items(s, src)]
+    if not items:
+        return None
+    return {"items": sorted(items, key=lambda d: d["id"]), "seconds": int(ch.ad_seconds), "gap_ms": AD_GAP_MS}
 
 
 def _signature(items: list[dict], block, bumps) -> str:
@@ -530,13 +729,18 @@ def _new_version(s: Session, ch: Channel, *, reason: str, actor: str, now: datet
     if not pool:
         return None
     block, bumps = block_config(ch), bump_decks(ch)
+    ads = ad_config(s, ch)
+    if ads:
+        bumps["ads"] = ads
     eng = Engine(ch.slug, [Version.from_row(r) for r in rows])
     cur = eng.version_at(now_ms) if rows else None
     latest = rows[-1] if rows else None
     if latest is not None and not force:
         lv = Version.from_row(latest)
-        if _signature(lv.items, lv.block, {"channel": lv.channel_deck, "station": lv.station_deck, "next": lv.next_slide}) \
-                == _signature(pool, block, bumps):
+        was = {"channel": lv.channel_deck, "station": lv.station_deck, "next": lv.next_slide}
+        if lv.ads:
+            was["ads"] = lv.ads
+        if _signature(lv.items, lv.block, was) == _signature(pool, block, bumps):
             return None
     v = (latest.v if latest else 0) + 1
     if latest is None and reason in ("pool_changed", "publish"):
@@ -545,9 +749,8 @@ def _new_version(s: Session, ch: Channel, *, reason: str, actor: str, now: datet
 
     # A pack's positions are just the order things were found: shuffle those.
     curated = s.scalar(select(ChannelPack.id).where(ChannelPack.channel_id == ch.id)) is None
-    items = _order(ch, pool, None if (reshuffle or cur is None) else cur, v, positions=curated)
-    if reshuffle:
-        items = shuffled(items, f"{ch.seed}:{v}:reshuffle")
+    items = _order(ch, pool, None if (reshuffle or cur is None) else cur, v, positions=curated and not reshuffle,
+                   salt=f"reshuffle:{v}" if reshuffle else "order")
     start_index = 0
     if cur is None:
         # First version: take over when whatever is on air now ends.
@@ -599,6 +802,21 @@ def start(s: Session, ch: Channel, *, actor: str = "admin", now: datetime | None
         s.delete(r)
     s.flush()
     return publish(s, ch, reason="start", actor=actor, now=now, force=True)
+
+
+def rematerialise(s: Session, ch: Channel, now: datetime | None = None) -> int:
+    """Rewrite upcoming entries from the current versions (after a change
+    that only affects how the timeline is laid out, like sign-off hours).
+    What is on air now is kept."""
+    from .scheduler import current_entry, record_version, truncate_from
+
+    now = now or utcnow()
+    cur = current_entry(s, ch.id, now)
+    cut = cur.end if cur is not None else now
+    removed = truncate_from(s, ch, cut)
+    added = extend(s, ch, now)
+    record_version(s, ch, "rebuild", cut, added, removed, note="lineup re-laid (sign-off hours)")
+    return added
 
 
 def reset(s: Session, ch: Channel, *, actor: str = "admin", now: datetime | None = None) -> LineupVersion | None:
@@ -663,7 +881,7 @@ def extend(s: Session, ch: Channel, now: datetime | None = None, horizon: dateti
         return 0
     segs = list(eng.segments(from_ms, to_ms))
     items = _titles(s, {sg.item["id"] for sg in segs if sg.item} | {sg.next_item["id"] for sg in segs if sg.next_item})
-    added = 0
+    out: list[ScheduleEntry] = []
     for sg in segs:
         begin = max(sg.start_ms, from_ms) if t is not None else sg.start_ms
         if sg.end_ms - begin < 500:
@@ -671,21 +889,86 @@ def extend(s: Session, ch: Channel, now: datetime | None = None, horizon: dateti
         lead = (begin - sg.start_ms) / 1000  # joined part-way (only after a cut)
         e = to_entry(ch, sg, items, _ms_to_dt(begin), _ms_to_dt(sg.end_ms), lead)
         if e is not None:
-            s.add(e)
-            added += 1
+            out.append(e)
+    out = apply_signoff(ch, out)
+    for e in out:
+        s.add(e)
     s.flush()
-    return added
+    return len(out)
+
+
+_HM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def signoff_windows(ch: Channel, start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
+    """The channel's nightly closedown windows (UTC) overlapping [start, end)."""
+    cfg = ch.signoff or {}
+    a, b = _HM.match(str(cfg.get("start") or "")), _HM.match(str(cfg.get("end") or ""))
+    if not a or not b or cfg.get("start") == cfg.get("end"):
+        return []
+    from .config import settings
+    from .scheduler import _to_utc_naive, to_local
+
+    out = []
+    day = to_local(start - timedelta(days=1)).date()
+    last = to_local(end).date()
+    while day <= last:
+        ws = datetime.combine(day, datetime.min.time(), tzinfo=settings.timezone).replace(hour=int(a[1]), minute=int(a[2]))
+        we = datetime.combine(day, datetime.min.time(), tzinfo=settings.timezone).replace(hour=int(b[1]), minute=int(b[2]))
+        if we <= ws:
+            we += timedelta(days=1)  # "23:30" to "06:00" runs past midnight
+        ws, we = _to_utc_naive(ws), _to_utc_naive(we)
+        if we > start and ws < end:
+            out.append((ws, we))
+        day += timedelta(days=1)
+    return out
+
+
+def apply_signoff(ch: Channel, entries: list[ScheduleEntry]) -> list[ScheduleEntry]:
+    """Close the channel down overnight. The closedown begins when the
+    programme running at the window's start ends (broadcasters close after
+    the last show) and lasts until the first programme starting at or after
+    the window's end, so it signs back on at a programme start. The
+    lineup's clock keeps running underneath."""
+    if not entries or not ch.signoff:
+        return entries
+    for ws, we in signoff_windows(ch, entries[0].start, entries[-1].end):
+        spanning = next((e for e in entries if e.start < ws < e.end and e.kind == EntryKind.PROGRAMME), None)
+        cut = spanning.end if spanning is not None else ws
+        resume = next((e.start for e in entries if e.kind == EntryKind.PROGRAMME and e.start >= we), None)
+        resume = resume or entries[-1].end
+        if resume <= cut:
+            continue
+        kept = [e for e in entries if e.end <= cut or e.start >= resume]
+        for e in entries:
+            if e.start < cut < e.end and e not in kept:
+                e.end = cut  # a break cut short by the closedown
+                kept.append(e)
+        from .scheduler import to_local
+
+        back = to_local(resume)
+        kept.append(ScheduleEntry(channel_id=ch.id, start=cut, end=resume, kind=EntryKind.BREAK,
+                                  title=f"{ch.name} — closed down until {back:%H:%M}",
+                                  description="The channel signs off overnight and comes back with the next programme.",
+                                  state={"card": "signoff", "back": back.strftime("%H:%M")}))
+        entries = sorted(kept, key=lambda e: e.start)
+    return entries
 
 
 def to_entry(ch: Channel, sg: Segment, items: dict[int, MediaItem], start: datetime, end: datetime,
              lead: float = 0.0) -> ScheduleEntry | None:
     ref = {"v": sg.v, "k": sg.cycle, "i": sg.index}
-    if sg.kind == "video":
+    if sg.kind in ("video", "ad"):
         it = sg.item or {}
         mi = items.get(it.get("id"))
         if mi is None:
             return None
         state = {"lineup": ref, "in_s": round(float(it.get("in_s", 0)) + lead, 3)}
+        if sg.kind == "ad":
+            state["ad"] = True
+            return ScheduleEntry(channel_id=ch.id, start=start, end=end, kind=EntryKind.FILLER, media_item_id=mi.id,
+                                 playback_source_id=it.get("source_id"), title=f"Commercial break: {mi.title}"[:512],
+                                 description=None, state=state)
         return ScheduleEntry(channel_id=ch.id, start=start, end=end, kind=EntryKind.PROGRAMME, media_item_id=mi.id,
                              playback_source_id=it.get("source_id"), title=mi.title, description=mi.description, state=state)
     nxt = items.get((sg.next_item or {}).get("id"))
@@ -694,6 +977,15 @@ def to_entry(ch: Channel, sg: Segment, items: dict[int, MediaItem], start: datet
         return ScheduleEntry(channel_id=ch.id, start=start, end=end, kind=EntryKind.BREAK, title=coming,
                              state={"lineup": ref, "card": "up-next", "lead": lead})
     cb, sb = sg.channel_bump or {}, sg.station_bump or {}
+    if sg.kind in ("bump-open", "bump-close"):
+        first, _, rest, _ = split_layout(cb, sb, sg.closing)
+        half = "open" if sg.kind == "bump-open" else "close"
+        slides = first if half == "open" else rest
+        return ScheduleEntry(channel_id=ch.id, start=start, end=end, kind=EntryKind.BREAK, title=coming,
+                             description=" / ".join(x[0] for x in slides)[:1000] or None,
+                             state={"lineup": ref, "card": "bump", "half": half, "lead": lead,
+                                    "bump": [cb.get("id"), sb.get("id")],
+                                    "slides": [[t_, round(a, 3), round(b, 3), part] for t_, a, b, part in slides]})
     text = " / ".join(x["text"] for x in cb.get("slides", []) + sb.get("slides", []))
     return ScheduleEntry(channel_id=ch.id, start=start, end=end, kind=EntryKind.BREAK, title=coming,
                          description=text[:1000] or None,

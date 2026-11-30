@@ -637,7 +637,7 @@ def channel_lineup(channel_id: int, at: datetime | None = None):
             segs.append({"kind": sg.kind, "v": sg.v, "cycle": sg.cycle, "start": _iso(lineup._ms_to_dt(sg.start_ms)),
                          "seconds": round(sg.dur_ms / 1000, 3), "item": (sg.item or {}).get("id"),
                          "title": (sg.item or {}).get("title"),
-                         "bump": [sg.channel_bump["id"], sg.station_bump["id"]] if sg.kind == "bump" else None})
+                         "bump": [sg.channel_bump["id"], sg.station_bump["id"]] if sg.channel_bump and sg.station_bump else None})
             if len(segs) >= 40:
                 break
         return {"mode": ch.mode, "versions": [lineup.version_summary(r, ch.slug) for r in rows],
