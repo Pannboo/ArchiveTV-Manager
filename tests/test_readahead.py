@@ -286,6 +286,29 @@ class _StallingHandler(BaseHTTPRequestHandler):
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not installed")
+def _start_programme_now(s, ch, lead: float = 0.5) -> None:
+    """Schedules are anchored to the hour, so a short looping test programme
+    would otherwise be joined at a random point (late enough and the stall
+    is never reached, or not even one whole video frame arrives). Shift the
+    timeline so a programme starts just as the viewer tunes in."""
+    from datetime import timedelta
+
+    from sqlalchemy import select
+
+    from archivetv.db import utcnow
+    from archivetv.models import ScheduleEntry
+
+    now = utcnow()
+    es = s.scalars(select(ScheduleEntry).where(ScheduleEntry.channel_id == ch.id).order_by(ScheduleEntry.start)).all()
+    cur = next((e for e in es if e.start <= now < e.end), None)
+    if cur is None:
+        return
+    shift = now - cur.start - timedelta(seconds=lead)
+    for e in es:
+        e.start, e.end = e.start + shift, e.end + shift
+    s.commit()
+
+
 def test_origin_stall_with_readahead_end_to_end(session, tmp_path, monkeypatch):
     """A 7 s origin stall 12 s into a high-bitrate (~14 Mbps) programme: the
     read-ahead path (burst, -readrate_catchup, pacer, back-pressure) keeps
@@ -323,6 +346,7 @@ def test_origin_stall_with_readahead_end_to_end(session, tmp_path, monkeypatch):
     ps = it.playback_sources[0]
     ps.playback_type, ps.local_path, ps.url = PlaybackType.DIRECT_URL, None, f"http://{host}:{srv.server_port}/remote.ts"
     ch = _channel(session, f"stall{readahead_s}", [it])
+    _start_programme_now(session, ch)
 
     async def run():
         m = StreamManager()
