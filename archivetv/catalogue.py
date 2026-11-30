@@ -27,11 +27,34 @@ _NON_ALNUM = re.compile(r"[^a-z0-9]+")
 _NOISE = re.compile(r"\b(full (episode|movie)|hd|sd|1080p|720p|480p|official|remastered|restored)\b")
 
 
-def title_key(title: str) -> str:
-    t = unicodedata.normalize("NFKD", title or "").encode("ascii", "ignore").decode().lower()
-    t = _NOISE.sub(" ", t)
+_YEAR = re.compile(r"\b(18|19|20)\d\d\b")
+_STOP = {"a", "an", "the", "in", "and", "of", "starring", "featuring", "feat", "with"}
+_COLLECTION_SEP = " — "  # "<Archive item> — <file>" titles of multi-video items
+
+
+def _key_words(text: str) -> list[str]:
+    t = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().lower()
     t = re.sub(r"\(.*?\)|\[.*?\]", " ", t)
-    return _NON_ALNUM.sub(" ", t).strip()
+    t = _NON_ALNUM.sub(" ", t)  # first, so "_1936" and "-hd" separate into words
+    t = _YEAR.sub(" ", _NOISE.sub(" ", t))
+    words = t.split()
+    while words and words[0].isdigit():  # track numbers: "01 Congo Jazz"
+        words.pop(0)
+    return [w for w in words if w not in _STOP]
+
+
+def title_key(title: str) -> str:
+    """Loose form of a title for spotting the same film from different
+    uploads: punctuation, years, track numbers, small words and quality
+    tags are ignored, and a "<collection> — <file>" title is keyed on its
+    file part when that part says enough on its own. Only titles with
+    compatible running times count as duplicates (find_duplicate)."""
+    title = title or ""
+    if _COLLECTION_SEP in title:
+        tail = _key_words(title.rsplit(_COLLECTION_SEP, 1)[1])
+        if len(tail) >= 3:
+            return " ".join(tail)
+    return " ".join(_key_words(title))
 
 
 # ---------------------------------------------------------------- eligibility
@@ -167,19 +190,119 @@ def find_duplicate(s: Session, item: MediaItem) -> tuple[MediaItem, str] | None:
         return None
     candidates = s.scalars(select(MediaItem).where(MediaItem.title_key == item.title_key, MediaItem.id != me).limit(20)).all()
     for c in candidates:
-        if item.episode is not None and c.episode is not None and (item.season, item.episode) != (c.season, c.episode):
-            continue  # same series title, different episode
-        if item.duration and c.duration:
-            tol = max(5.0, 0.03 * max(item.duration, c.duration))
-            if abs(item.duration - c.duration) > tol:
-                continue
-        return (c.duplicate_of or c), "same title and duration"
+        if same_programme(item, c):
+            orig = c.duplicate_of or c
+            if orig.id != item.id:
+                return orig, "same title and duration"
     return None
+
+
+def same_programme(a: MediaItem, b: MediaItem) -> bool:
+    """Two catalogue items with the same title key are the same programme
+    unless their episode numbers differ or their running times don't match."""
+    if a.episode is not None and b.episode is not None and (a.season, a.episode) != (b.season, b.episode):
+        return False  # same series title, different episode
+    if a.duration and b.duration:
+        tol = max(5.0, 0.03 * max(a.duration, b.duration))
+        if abs(a.duration - b.duration) > tol:
+            return False
+    return True
+
+
+def rekey_duplicates(s: Session) -> dict:
+    """Recompute every title key and flag the duplicates the looser key now
+    finds. In each group the copy already airing (else the oldest) stays the
+    original. A later copy is taken off pack channels that already air the
+    original; on other channels it is only flagged for the admin."""
+    from .models import ChannelPack
+
+    items = s.scalars(select(MediaItem).order_by(MediaItem.id)).all()
+    for it in items:
+        it.title_key = title_key(it.title)
+    s.flush()
+    on_air = {ci.media_item_id for ci in s.scalars(select(ChannelItem)).all()}
+    groups: dict[str, list[MediaItem]] = {}
+    for it in items:
+        if it.title_key and len(it.title_key) >= 4:
+            groups.setdefault(it.title_key, []).append(it)
+    pack_channels = {cid for cid in s.scalars(select(ChannelPack.channel_id)).all() if cid}
+    flagged = removed = 0
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        group.sort(key=lambda it: (it.id not in on_air, it.id))
+        originals: list[MediaItem] = []
+        for it in group:
+            orig = next((o for o in originals if same_programme(it, o)), None)
+            if orig is None:
+                originals.append(it)
+                continue
+            if it.duplicate_of_id is None:
+                it.duplicate_of_id = orig.id
+                it.flags = [f for f in it.flags or [] if not f.startswith("Possible duplicate of")] + [
+                    f"Possible duplicate of #{orig.id} ({orig.source.provider if orig.source else '?'}: {orig.title}) — same title and duration"]
+                flagged += 1
+            mine = s.scalars(select(ChannelItem).where(ChannelItem.media_item_id == it.id)).all()
+            theirs = {ci.channel_id for ci in s.scalars(select(ChannelItem).where(ChannelItem.media_item_id == orig.id)).all()}
+            for ci in mine:
+                if ci.channel_id in pack_channels and ci.channel_id in theirs:
+                    s.delete(ci)
+                    _audit(s, it, "duplicate_off_air", note=f"same programme as #{orig.id} on channel #{ci.channel_id}")
+                    removed += 1
+    s.flush()
+    return {"flagged": flagged, "removed_from_channels": removed}
+
+
+_STATUS_RANK = {ReviewStatus.APPROVED: 0, ReviewStatus.PENDING_REVIEW: 1, ReviewStatus.VALIDATING: 2, ReviewStatus.DISCOVERED: 3}
+
+
+def merge_split_copies(s: Session, rec: MediaRecord) -> MediaSource | None:
+    """Fold catalogue items that hold *parts of* this record back into one.
+
+    Older imports could split one video into an item per encoding
+    (``film_256k``, ``film_vcd``...). When a record now covers files those
+    items were built from, the best of them (approved first, then oldest)
+    takes over the record's id and the unreviewed rest are rejected as merged.
+    Approved copies are only flagged, so nothing on air changes.
+    """
+    files = set((rec.raw or {}).get("files") or [])
+    if not files or not rec.parent_external_id:
+        return None
+    siblings = s.scalars(
+        select(MediaSource).where(
+            MediaSource.provider == rec.provider,
+            MediaSource.parent_external_id == rec.parent_external_id,
+            MediaSource.external_id != rec.external_id,
+        )
+    ).all()
+    parts = [src for src in siblings if src.item is not None and files & set((src.raw or {}).get("files") or [])]
+    if not parts:
+        return None
+    parts.sort(key=lambda src: (_STATUS_RANK.get(src.item.review_status, 9), src.id))
+    keeper, rest = parts[0], parts[1:]
+    keeper.external_id = rec.external_id
+    keep = keeper.item
+    if keep.duplicate_of_id in {src.item.id for src in rest}:
+        keep.duplicate_of_id = None
+        keep.flags = [f for f in keep.flags or [] if not f.startswith("Possible duplicate of")]
+    for src in rest:
+        item = src.item
+        item.duplicate_of_id = keep.id
+        if item.review_status in (ReviewStatus.APPROVED, ReviewStatus.REJECTED):
+            continue
+        _audit(s, item, "merged_duplicate", item.review_status, ReviewStatus.REJECTED,
+               note=f"same video as #{keep.id} in another encoding")
+        item.review_status = ReviewStatus.REJECTED
+        item.review_note = f"Merged into #{keep.id}: same video in another encoding"
+    s.flush()
+    return keeper
 
 
 def upsert_record(s: Session, rec: MediaRecord, rule: DiscoveryRule | None = None) -> tuple[MediaItem, bool]:
     """Insert or refresh a provider record. Returns (item, created)."""
     src = s.scalar(select(MediaSource).where(MediaSource.provider == rec.provider, MediaSource.external_id == rec.external_id))
+    if src is None:
+        src = merge_split_copies(s, rec)
     created = src is None
     now = utcnow()
     if created:

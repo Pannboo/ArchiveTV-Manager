@@ -13,18 +13,19 @@ from datetime import timedelta
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from .catalogue import IPTV_TYPES, is_known, title_key, upsert_record
 from .config import settings
 from .db import session_scope, utcnow
 from .enums import Eligibility, PlaybackType, ReviewStatus, RuleKind
-from .models import DiscoveryRule, MediaItem, MediaSource, PlaybackSource
+from .models import AppSetting, AuditLog, DiscoveryRule, MediaItem, MediaSource, PlaybackSource
 from .providers import MediaRecord, ProviderError, QuotaExhausted, get_provider
 from .quota import record_error, record_success
 from .validator import validate_source
 
 log = logging.getLogger(__name__)
+BATCH = 6  # finds validated and applied together
 
 
 @dataclass
@@ -159,19 +160,27 @@ async def run_query(
                     else:
                         item.review_status = ReviewStatus.VALIDATING
                         to_validate.append(item.id)
-    await validate_items(to_validate)
-    if res.new_item_ids and settings.ai_enrich:
-        # Clean titles, tag and classify before anyone (or any pack) looks at them.
-        from . import ai
+    # Validate in small batches and apply each batch straight away, so the
+    # first finds can air within a minute instead of after the whole page.
+    checking = set(to_validate)
+    for i in range(0, len(res.new_item_ids), BATCH):
+        batch = res.new_item_ids[i:i + BATCH]
+        await validate_items([x for x in batch if x in checking])
+        if settings.ai_enrich:
+            # Clean titles, tag and classify before anyone (or any pack) looks at them.
+            from . import ai
 
-        if ai.available():
-            await ai.enrich_items(res.new_item_ids)
+            if ai.available():
+                await ai.enrich_items(batch)
+        if pack_rule and rule_id is not None:
+            # A channel pack's rule: apply the pack's policy (auto-air or review queue).
+            from .packs import after_validation
+
+            done = await after_validation(rule_id, batch)
+            res.auto_aired += done.get("aired", 0)
+            if done.get("aired"):
+                _wake_off_air_channels(rule_id)
     if pack_rule and rule_id is not None:
-        # A channel pack's rule: apply the pack's policy (auto-air or review queue).
-        from .packs import after_validation
-
-        done = await after_validation(rule_id, res.new_item_ids)
-        res.auto_aired = done.get("aired", 0)
         if provider_name == "youtube" and kind == "search":
             # The channels behind these finds become suggestions to curate.
             from .ytfollow import note_search_finds
@@ -181,6 +190,20 @@ async def run_query(
     if waiting > 0:
         await notify(f"ArchiveTV: {waiting} new {provider.label} item(s) awaiting review")
     return res
+
+
+def _wake_off_air_channels(rule_id: int) -> None:
+    """A channel showing its off-air slate goes on air as soon as finds are
+    approved (others pick them up on the next schedule pass)."""
+    from .enums import EntryKind
+    from .scheduler import current_entry, maintain
+
+    with session_scope() as s:
+        rule = s.get(DiscoveryRule, rule_id)
+        for ch in rule.channels if rule else []:
+            cur = current_entry(s, ch.id)
+            if ch.enabled and (cur is None or cur.kind == EntryKind.SLATE):
+                maintain(s, ch)
 
 
 async def run_ids(provider_name: str, ids: list[str], params: dict[str, Any] | None = None,
@@ -342,6 +365,58 @@ async def refresh_item(item_id: int) -> bool:
     with session_scope() as s:
         upsert_record(s, rec)
     return True
+
+
+REGROUP_KEY = "_archive_regrouped"
+REGROUP_VERSION = "3"  # bump when Archive file grouping, titles or duplicate keys change
+
+
+async def regroup_archive() -> dict:
+    """Re-read Archive items that were split into several catalogue items
+    (one per encoding) and fold the copies together (catalogue.merge_split_copies).
+    Only records already in the catalogue are touched; nothing new is added."""
+    with session_scope() as s:
+        parents = s.scalars(
+            select(MediaSource.parent_external_id)
+            .where(MediaSource.provider == "archive", MediaSource.parent_external_id.is_not(None))
+            .group_by(MediaSource.parent_external_id)
+            .having(func.count() > 1)
+        ).all()
+        before = s.scalar(select(func.count()).select_from(AuditLog).where(AuditLog.action == "merged_duplicate"))
+    provider = get_provider("archive")
+    checked = 0
+    for parent in parents:
+        try:
+            recs = await provider.get_item_records(parent)
+        except ProviderError as e:
+            log.warning("regroup %s: %s", parent, e)
+            continue
+        checked += 1
+        with session_scope() as s:
+            known = s.scalars(select(MediaSource).where(MediaSource.provider == "archive", MediaSource.parent_external_id == parent)).all()
+            ids = {src.external_id for src in known}
+            files = {f for src in known for f in (src.raw or {}).get("files") or []}
+            for rec in recs:
+                if rec.external_id in ids or files & set((rec.raw or {}).get("files") or []):
+                    upsert_record(s, rec)
+    from .catalogue import rekey_duplicates
+
+    with session_scope() as s:
+        dups = rekey_duplicates(s)  # titles may have changed: re-key and flag duplicates across uploads
+    with session_scope() as s:
+        after = s.scalar(select(func.count()).select_from(AuditLog).where(AuditLog.action == "merged_duplicate"))
+        row = s.get(AppSetting, REGROUP_KEY) or AppSetting(key=REGROUP_KEY, value="")
+        row.value = REGROUP_VERSION
+        s.add(row)
+    log.info("regrouped %d Archive items, merged %d duplicate copies, flagged %d duplicates across uploads "
+             "(%d taken off pack channels)", checked, after - before, dups["flagged"], dups["removed_from_channels"])
+    return {"checked": checked, "merged": after - before, **dups}
+
+
+def regroup_due() -> bool:
+    with session_scope() as s:
+        row = s.get(AppSetting, REGROUP_KEY)
+        return not row or row.value != REGROUP_VERSION
 
 
 async def notify(message: str) -> None:
