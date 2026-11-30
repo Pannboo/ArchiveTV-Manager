@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { api, qs, type ChannelDetail, type MediaSummary, type Paged, type Rule } from "../api";
-import { Act, Chip, Field, fmtDur, Loading, StatusChip, useLoad, useMeta } from "../ui";
+import { api, qs, type Bump, type ChannelDetail, type LineupInfo, type MediaSummary, type Paged, type Rule } from "../api";
+import { Act, Chip, Field, fmtDur, fmtTime, Loading, StatusChip, useLoad, useMeta } from "../ui";
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
@@ -17,19 +17,22 @@ export default function ChannelPage() {
         <span className="row">
           <Link className="btn" to={`/schedule?channel=${c.id}`}>Schedule</Link>
           <Act run={async () => api.post<{ added: number }>(`/channels/${c.id}/schedule/generate?mode=regenerate`)}
-            confirm="Rebuild all upcoming entries? The programme on air now is kept."
-            ok={(r) => `Schedule regenerated (${(r as { added: number }).added} entries).`}>Regenerate schedule</Act>
+            confirm={c.mode === "lineup" ? "Publish a freshly shuffled lineup? It takes over when the current segment ends."
+              : "Rebuild all upcoming entries? The programme on air now is kept."}
+            ok={(r) => `Schedule regenerated (${(r as { added: number }).added} entries).`}>{c.mode === "lineup" ? "Reshuffle lineup" : "Regenerate schedule"}</Act>
         </span>
       </div>
       <div className="two">
         <div>
           <SettingsForm c={c} onSaved={ch.reload} />
+          {c.mode === "lineup" && <LineupPanel c={c} onSaved={ch.reload} />}
           <ItemsPanel c={c} setC={ch.setData} />
         </div>
         <div>
           <LookPanel c={c} />
           <LogoPanel c={c} setC={ch.setData} />
           <BlocksPanel c={c} setC={ch.setData} reload={ch.reload} />
+          <RecreatePanel c={c} onDone={ch.reload} />
           <DeletePanel c={c} />
         </div>
       </div>
@@ -72,6 +75,9 @@ function SettingsForm({ c, onSaved }: { c: ChannelDetail; onSaved: () => void })
           <option value="auto">Automatic (from the look)</option>
           <option value="bumper">Animated “Coming up next” bumper</option>
           <option value="lineup">“Up next” lineup card</option></select></Field>
+        {f.mode === "lineup" && <Field label="Bump break after about (minutes; 0 = after every programme)">
+          <input type="number" min={0} max={240} value={f.bump_every_minutes}
+            onChange={(e) => setF({ ...f, bump_every_minutes: Number(e.target.value) })} /></Field>}
         <Field label="Break card length (seconds)"><input type="number" min={4} max={120} value={f.break_seconds}
           onChange={(e) => setF({ ...f, break_seconds: Number(e.target.value) })} /></Field>
         <Field label="Programme history (catch-up window)"><select value={f.catchup_days} onChange={(e) => setF({ ...f, catchup_days: Number(e.target.value) })}>
@@ -79,7 +85,8 @@ function SettingsForm({ c, onSaved }: { c: ChannelDetail; onSaved: () => void })
       </div>
       <Field label="Description"><textarea {...txt("description")} /></Field>
       <label className="inline"><input type="checkbox" {...chk("enabled")} /> Enabled (published in the feeds)</label>
-      <label className="inline"><input type="checkbox" {...chk("breaks_enabled")} /> “Up next” break card before each programme</label>
+      <label className="inline"><input type="checkbox" {...chk("breaks_enabled")} /> {f.mode === "lineup"
+        ? "“Up next” card between programmes inside a block" : "“Up next” break card before each programme"}</label>
       <label className="inline"><input type="checkbox" {...chk("idents_between")} /> Station ident between programmes</label>
       <label className="inline"><input type="checkbox" {...chk("filler_pad")} /> Pad to block starts with filler</label>
       <label className="inline"><input type="checkbox" {...chk("catchup_enabled")} /> Catch-up and Start Over (nothing is recorded)</label>
@@ -96,6 +103,7 @@ function SettingsForm({ c, onSaved }: { c: ChannelDetail; onSaved: () => void })
           fallback_item_id: f.fallback_item_id ? Number(f.fallback_item_id) : null, catchup_days: f.catchup_days, description: f.description || null,
           enabled: f.enabled, idents_between: f.idents_between, filler_pad: f.filler_pad, catchup_enabled: f.catchup_enabled, rule_ids: f.rule_ids,
           breaks_enabled: f.breaks_enabled, break_seconds: f.break_seconds, card_theme: f.card_theme, break_style: f.break_style,
+          bump_every_minutes: f.bump_every_minutes,
         });
         onSaved();
       }} ok="Channel saved. Upcoming entries update as content changes; Regenerate to rebuild now.">Save channel</Act></p>
@@ -115,7 +123,7 @@ function ItemsPanel({ c, setC }: { c: ChannelDetail; setC: (d: ChannelDetail) =>
       <h3 style={{ marginTop: 0 }}>Content ({c.items.length})</h3>
       <div className="scroll">
         <table>
-          <thead><tr><th>Pos</th><th>Item</th><th>Role</th><th>Duration</th><th>Airs?</th><th></th></tr></thead>
+          <thead><tr><th>Pos</th><th>Item</th><th>Role</th><th>Duration</th>{c.mode === "lineup" && <th title="Skip a tape's leader or tail (seconds)">Trim in / out</th>}<th>Airs?</th><th></th></tr></thead>
           <tbody>
             {c.items.map((i) => (
               <tr key={i.id}>
@@ -126,11 +134,19 @@ function ItemsPanel({ c, setC }: { c: ChannelDetail; setC: (d: ChannelDetail) =>
                 <td><select value={i.role} onChange={async (e) => setC(await api.patch<ChannelDetail>(`/channels/${c.id}/items/${i.id}`, { role: e.target.value }))}>
                   {meta.roles.map((r) => <option key={r}>{r}</option>)}</select></td>
                 <td className="small">{fmtDur(i.duration)}</td>
+                {c.mode === "lineup" && <td className="row" style={{ flexWrap: "nowrap" }}>
+                  {(["in_s", "out_s"] as const).map((k) => (
+                    <input key={k} type="number" min={0} placeholder={k === "in_s" ? "0" : "end"} defaultValue={i[k] ?? ""} style={{ width: 70 }}
+                      onBlur={async (e) => {
+                        const v = e.target.value === "" ? null : Number(e.target.value);
+                        if (v !== i[k]) setC(await api.patch<ChannelDetail>(`/channels/${c.id}/items/${i.id}`, { [k]: v }));
+                      }} />
+                  ))}</td>}
                 <td>{i.schedulable ? <Chip cls="ok">eligible</Chip> : <Chip cls="warn" >not eligible</Chip>}</td>
                 <td><Act className="danger" run={async () => setC(await api.del<ChannelDetail>(`/channels/${c.id}/items/${i.id}`))}>Remove</Act></td>
               </tr>
             ))}
-            {!c.items.length && <tr><td colSpan={6} className="muted">No content yet. Add approved items below.</td></tr>}
+            {!c.items.length && <tr><td colSpan={7} className="muted">No content yet. Add approved items below.</td></tr>}
           </tbody>
         </table>
       </div>
@@ -240,10 +256,87 @@ function DeletePanel({ c }: { c: ChannelDetail }) {
   return (
     <div className="panel">
       <h3 style={{ marginTop: 0 }}>Delete channel</h3>
-      <p className="small muted">Removes the channel and its schedule. Catalogue items are untouched. Type <code>{c.slug}</code> to confirm.</p>
+      <p className="small muted">Removes the channel and its schedule. Catalogue items are untouched.{c.pack_id ? " Its pack is uninstalled too, so you can install it again from Packs." : ""} Type <code>{c.slug}</code> to confirm.</p>
       <div className="row"><input type="text" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
         <Act className="danger" disabled={confirm !== c.slug} run={async () => { await api.del(`/channels/${c.id}?confirm=${encodeURIComponent(confirm)}`); nav("/channels"); }}
           ok="Channel deleted.">Delete</Act></div>
+    </div>
+  );
+}
+
+// Bump decks are edited as text: one bump per paragraph, one slide per line.
+const deckText = (deck: Bump[]) => deck.map((b) => b.slides.map((s) => s.text).join("\n")).join("\n\n");
+const parseDeck = (text: string): Bump[] => text.split(/\n\s*\n/).map((p) => p.split("\n").map((l) => l.trim()).filter(Boolean))
+  .filter((l) => l.length).map((l) => ({ slides: l.map((text) => ({ text })) }));
+
+function LineupPanel({ c, onSaved }: { c: ChannelDetail; onSaved: () => void }) {
+  const meta = useMeta();
+  const info = useLoad(() => api.get<LineupInfo>(`/channels/${c.id}/lineup`), [c.id]);
+  const [deck, setDeck] = useState(deckText(c.bumps));
+  useEffect(() => setDeck(deckText(c.bumps)), [c.id]);
+  const d = info.data;
+  return (
+    <div className="panel">
+      <h3 style={{ marginTop: 0 }}>Lineup</h3>
+      <p className="small muted">The channel airs a published running order on a fixed clock, like an always-on station: everyone who tunes in
+        lands in the same place. Changes to the content, trims or bumps publish a new version that takes over when the current segment ends.</p>
+      {d && <>
+        <div className="row">
+          <Act run={async () => { await api.post(`/channels/${c.id}/lineup/publish`, {}); info.reload(); }} ok="Published.">Publish now</Act>
+          <Act run={async () => { await api.post(`/channels/${c.id}/lineup/publish`, { reshuffle: true }); info.reload(); }}
+            ok="Published a reshuffled version.">Publish reshuffled</Act>
+          <span className="small muted">{d.station_bumps} station bumps · {d.block ? `bump break about every ${d.bump_every_minutes} min` : "bump after every programme"}</span>
+        </div>
+        <h4>Coming up</h4>
+        <div className="scroll" style={{ maxHeight: 220 }}>
+          <table><tbody>
+            {d.segments.slice(0, 16).map((s, i) => (
+              <tr key={i} className={s.kind === "video" ? "" : "muted"}>
+                <td className="small">{fmtTime(s.start, meta.timezone, "time")}</td>
+                <td>{s.kind === "video" ? s.title : s.kind === "bump" ? <Chip>bump {s.bump?.[0]}</Chip> : <Chip>up next</Chip>}</td>
+                <td className="small">{fmtDur(s.seconds)}</td>
+              </tr>
+            ))}
+            {!d.segments.length && <tr><td className="muted">Nothing published yet: add eligible programmes.</td></tr>}
+          </tbody></table>
+        </div>
+        <h4>Versions</h4>
+        <div className="scroll" style={{ maxHeight: 160 }}>
+          <table><thead><tr><th>v</th><th>Took over</th><th>Items</th><th>Runtime</th><th>Why</th></tr></thead><tbody>
+            {[...d.versions].reverse().map((v) => (
+              <tr key={v.v}><td>{v.v}</td><td className="small">{fmtTime(new Date(v.effectiveAtMs).toISOString(), meta.timezone)}</td>
+                <td>{v.items}</td><td className="small">{fmtDur(v.videoSeconds)}</td><td className="small">{v.reason}</td></tr>
+            ))}
+          </tbody></table>
+        </div>
+      </>}
+      <h4>Channel bumps</h4>
+      <p className="small muted">One bump per paragraph, one slide per line. They air over music at each bump break, followed by a station bump.
+        {d?.default_bumps && " This channel is using generated station-ID bumps until you write its own."}</p>
+      <textarea rows={8} value={deck} onChange={(e) => setDeck(e.target.value)} placeholder={"You're watching the late show.\nStay up.\n\nDon't touch that dial."} />
+      <p><Act run={async () => { await api.patch(`/channels/${c.id}`, { bumps: parseDeck(deck) }); onSaved(); info.reload(); }}
+        ok="Bumps saved; they take over at the next segment.">Save bumps</Act></p>
+    </div>
+  );
+}
+
+function RecreatePanel({ c, onDone }: { c: ChannelDetail; onDone: () => void }) {
+  const [confirm, setConfirm] = useState("");
+  const [clear, setClear] = useState(false);
+  return (
+    <div className="panel">
+      <h3 style={{ marginTop: 0 }}>Recreate channel</h3>
+      <p className="small muted">Starts the channel over from now: a new seed, the upcoming schedule{c.mode === "lineup" ? " and every lineup version" : ""} thrown
+        away and a fresh timeline. Aired history stays for catch-up. Viewers reconnect onto the new timeline.
+        {c.pack_id ? " This channel comes from a pack, which refills it straight away." : ""} Type <code>{c.slug}</code> to confirm.</p>
+      <label className="inline small"><input type="checkbox" checked={clear} onChange={(e) => setClear(e.target.checked)} />
+        {c.pack_id ? " Also drop content the pack didn't find (manual additions)" : " Also remove all content (start empty)"}</label>
+      <div className="row"><input type="text" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
+        <Act className="danger" disabled={confirm !== c.slug} run={async () => {
+          await api.post(`/channels/${c.id}/recreate${qs({ confirm, clear_items: clear })}`);
+          setConfirm("");
+          onDone();
+        }} ok="Channel recreated.">Recreate</Act></div>
     </div>
   );
 }

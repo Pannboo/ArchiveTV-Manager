@@ -169,6 +169,24 @@ export interface Channel {
   break_seconds: number;
   card_theme: string;
   break_style: "auto" | "lineup" | "bumper";
+  bump_every_minutes: number;
+  bumps: Bump[];
+  pack_id: number | null;
+}
+
+export interface Bump { id?: string; slides: { text: string }[]; date_range?: [string, string]; active?: boolean }
+
+export interface LineupInfo {
+  mode: string;
+  versions: { v: number; manifest: string; epochMs: number; effectiveAtMs: number; startIndex: number; items: number;
+    videoSeconds: number; reason: string; actor: string; createdAt: string | null }[];
+  block: { length_ms: number; card_ms: number } | null;
+  bump_every_minutes: number;
+  channel_bumps: Bump[];
+  default_bumps: boolean;
+  station_bumps: number;
+  segments: { kind: "video" | "up-next" | "bump"; v: number; cycle: number; start: string; seconds: number; item: number | null;
+    title: string | null; bump: [string, string] | null }[];
 }
 
 export interface ChannelDetail extends Omit<Channel, "items"> {
@@ -181,7 +199,7 @@ export interface ChannelDetail extends Omit<Channel, "items"> {
   break_style_resolved: "lineup" | "bumper";
   rule_ids: number[];
   items: { id: number; media_item_id: number; title: string | null; role: string; position: number; duration: number | null;
-    review_status: string | null; schedulable: boolean }[];
+    review_status: string | null; schedulable: boolean; in_s: number | null; out_s: number | null }[];
   blocks: { id: number; name: string; days: string; start_time: string; end_time: string; tag_filter: string | null; mode: string }[];
 }
 

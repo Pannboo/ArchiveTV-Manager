@@ -6,7 +6,7 @@
   "description": "Somebody's VHS of a Saturday morning, commercials and all. Home recordings of broadcast TV are usually still under copyright, so finds wait for review.",
   "look": "toon",
   "logo_text": "SAT AM",
-  "order": "shuffle",
+  "order": "lineup",
   "policy": "inbox",
   "target_hours": 60,
   "theme": "Home VHS recordings of Saturday-morning children's television: cartoons with their original commercials and bumpers",
@@ -44,5 +44,62 @@
     }
   ],
   "author": "ArchiveTV starter packs",
-  "version": 2
+  "version": 3,
+  "bump_every_minutes": 30,
+  "bumps": [
+    {
+      "id": "sat-001",
+      "slides": [
+        {
+          "text": "Pour the cereal."
+        }
+      ]
+    },
+    {
+      "id": "sat-002",
+      "slides": [
+        {
+          "text": "Don't wake your parents."
+        }
+      ]
+    },
+    {
+      "id": "sat-003",
+      "slides": [
+        {
+          "text": "Still in your pyjamas?"
+        },
+        {
+          "text": "Good."
+        }
+      ]
+    },
+    {
+      "id": "sat-004",
+      "slides": [
+        {
+          "text": "Saturday morning."
+        },
+        {
+          "text": "Every morning."
+        }
+      ]
+    },
+    {
+      "id": "sat-005",
+      "slides": [
+        {
+          "text": "Stay tuned for more cartoons."
+        }
+      ]
+    },
+    {
+      "id": "sat-006",
+      "slides": [
+        {
+          "text": "Be kind. Rewind."
+        }
+      ]
+    }
+  ]
 }

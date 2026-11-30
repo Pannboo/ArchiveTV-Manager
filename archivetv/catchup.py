@@ -25,7 +25,7 @@ from .config import settings
 from .db import session_scope, utcnow
 from .enums import EntryKind, ReviewStatus
 from .models import CatchupSession, Channel, PlaybackEvent, PlaybackSource, ScheduleEntry
-from .scheduler import current_entry, history_days
+from .scheduler import current_entry, history_days, media_offset
 from .stream import SLATE_SEGMENT, ChannelStream, SegmentPlan, StreamLimitError, StreamManager
 from .validator import playable_target
 
@@ -158,13 +158,13 @@ def resolve_request(s, channel: Channel, start: datetime, duration: float | None
     ps = _entry_source(e)
     if ps is None:
         raise CatchupError(410, f"'{e.title}' is no longer available for playback")
-    offset = (start - e.start).total_seconds()
+    offset = media_offset(e, start)
     if offset > 1.0 and ps.seekable is False:
         raise CatchupError(409, f"the source of '{e.title}' cannot seek; request the programme start instead")
     if duration is None or duration <= 0:
         duration = (e.end - start).total_seconds()
     duration = min(max(duration, MIN_DURATION), MAX_DURATION)
-    return CatchupRequest(channel.id, channel.slug, e.id, e.title, start, duration, e.start, e.end, max(0.0, offset))
+    return CatchupRequest(channel.id, channel.slug, e.id, e.title, start, duration, e.start, e.end, offset)
 
 
 def start_over_time(s, channel: Channel, now: datetime | None = None) -> datetime:
@@ -234,12 +234,12 @@ class CatchupStream(ChannelStream):
                 self.emitted_until = e.end
                 return None
             if e.kind == EntryKind.BREAK:
-                return self._break_plan(s, ch, e, pos, remaining, max(0.0, (pos - e.start).total_seconds()))
+                return self._break_plan(s, ch, e, pos, remaining, media_offset(e, pos))
             unavailable = e.kind != EntryKind.SLATE and (e.id in self.failed_entries or _entry_source(e) is None)
             if e.kind == EntryKind.SLATE or unavailable:
                 label = f"{e.title} - unavailable" if unavailable else None
                 return SegmentPlan(e.id, EntryKind.SLATE, e.title, pos, min(remaining, SLATE_SEGMENT), 0.0, label=label)
-            offset = max(0.0, (pos - e.start).total_seconds())
+            offset = media_offset(e, pos)
             plan, snapshot = self._source_plan(ch, e, pos, remaining, offset)
         return await self._resolve(plan, snapshot)
 

@@ -38,6 +38,7 @@ from .db import session_scope, utcnow
 from .enums import GENERATED_KINDS, EntryKind, Eligibility, PlaybackFormat, PlaybackType
 from .models import Channel, PlaybackEvent, PlaybackSource, ScheduleEntry, StreamSession
 from .scheduler import current_entry, extend, maintain, record_version, truncate_from
+from .lineup import in_point
 from .security import FFMPEG_PROTOCOLS
 from . import cache, cards, relay, ytstream
 from .validator import forget_target, playable_target
@@ -619,6 +620,8 @@ class ChannelStream:
                 return SegmentPlan(None, EntryKind.SLATE, f"{ch.name}", pos, 10.0, 0.0)
             offset = max(0.0, (pos - e.start).total_seconds())
             remaining = (e.end - pos).total_seconds()
+            if e.kind != EntryKind.SLATE:
+                offset += in_point(e)  # lineup trims: the programme starts this far into the file
             if remaining < 0.5:
                 self.emitted_until = e.end
                 return None

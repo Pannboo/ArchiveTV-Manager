@@ -227,6 +227,18 @@ A channel pack is a shareable recipe that builds a channel and keeps it filled. 
 | Saturday Morning | Archive `vhsvault` home recordings + YouTube | review | toon |
 | Live Music | YouTube, Creative Commons uploads only | review | concert |
 
+## Lineup channels (always-on station engine)
+
+A channel in **lineup** mode works like an always-on cable station. It publishes a running order (a *version*) on a fixed clock, and everyone who tunes in lands on the same second. Programmes play in that order in cycles. Inside a block of about `bump_every_minutes` an "up next" card sits between programmes, and at the end of a block a **bump break** airs: a few text slides from the channel's own deck, then one from the station's deck, over the music bed. Seasonal bumps (`"date_range": ["12-01", "12-26"]`) join the deck in season.
+
+When the content changes (a pack's new find, a tape gone, new trims or bumps), a new version takes over at the next segment boundary and carries on with the programme that would have played next, so nobody sees a jump. Sources can be the Internet Archive and YouTube. Everything streams over IPTV as usual (Xtream, M3U/XMLTV, HLS, catch-up), and the engine's data is published at `/api/public/lineup.json`, `/api/public/manifests/<slug>/v<N>.json` and `/api/public/live.json`.
+
+The starter packs use lineup mode (`"order": "lineup"`) and bring their own bumps. On the channel page you can edit the bump deck (one bump per paragraph, one slide per line), set trims per item to skip a tape's leader or tail, and publish or reshuffle a version.
+
+**Recreate and delete.** The channel page can **recreate** a channel: a new seed, the upcoming schedule and lineup thrown away, and a fresh start from now, keeping aired history for catch-up. It can optionally drop the content too; a pack channel then refills from its own finds. **Deleting** a pack's channel also uninstalls the pack, so you can install it again from Packs.
+
+See [docs/LINEUP_ENGINE.md](docs/LINEUP_ENGINE.md) for how the engine works and how it relates to browser-side stations.
+
 ## Break cards, bumpers, looks and logos
 
 With breaks on (channel settings, and on by default for pack channels), a short generated break airs before each programme, 12 seconds by default. FFmpeg draws it live; nothing is stored. There are two styles:

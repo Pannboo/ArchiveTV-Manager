@@ -31,13 +31,13 @@ from fastapi.responses import JSONResponse, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import logos
+from . import lineup, logos, themes
 from .config import settings
 from .db import session_scope, utcnow
 from .enums import GENERATED_KINDS, EntryKind, PlaybackType
 from .hls import READY_TIMEOUT, hls_manager
-from .models import Channel, ScheduleEntry
-from .scheduler import to_local
+from .models import Channel, LineupVersion, ScheduleEntry
+from .scheduler import media_offset, to_local
 from .stream import StreamLimitError, manager
 
 router = APIRouter(tags=["public"])
@@ -118,7 +118,7 @@ def direct_playback(e: ScheduleEntry, at: datetime) -> dict | None:
     item = e.media_item
     if item is None:
         return None
-    offset = max(0.0, (at - e.start).total_seconds())
+    offset = media_offset(e, at)
     if item.source is not None and item.source.provider == "youtube":
         vid = item.source.external_id
         embeddable = any(p.playback_type == PlaybackType.YOUTUBE_EMBED for p in item.playback_sources)
@@ -233,6 +233,62 @@ def public_guide(request: Request, hours: float = Query(6, gt=0, le=MAX_GUIDE_HO
                         "programmes": progs})
         return _json({"server_time": _iso(now), "from": _iso(frm), "to": _iso(to), "timezone": str(settings.timezone),
                       "channels": out}, max_age=60)
+
+
+# ------------------------------------------------------------ lineup engine
+# The engine's own data, in the shape of a spelunkr-style station: the
+# lineup (channels and their published versions), one manifest per version
+# (frozen running order with each programme's direct source) and a live
+# file. A client can compute the whole timeline from these; IPTV players
+# just tune to the streams.
+
+
+@router.get("/api/public/lineup.json")
+def public_lineup(request: Request):
+    _guard(request)
+    now, base = utcnow(), _base(request)
+    with session_scope() as s:
+        out = []
+        for ch in _channels(s):
+            rows = lineup.load_versions(s, ch.id)
+            cur = rows[-1] if rows else None
+            look = themes.for_channel(s, ch)
+            out.append({
+                "id": ch.slug, "name": ch.name, "dial": ch.number, "description": ch.description,
+                "group": ch.group_title, "color": themes.accent(look, ch), "look": look.key,
+                "logo_url": logos.url(ch, base), "mode": ch.mode, "streams": _streams(base, ch),
+                "stats": {"items": len(cur.items or []) if cur else 0,
+                          "videoSeconds": sum(int(d.get("duration", 0)) for d in (cur.items or [])) if cur else 0},
+                "versions": [lineup.version_summary(r, ch.slug) for r in rows[-3:]],
+            })
+        return _json({"engine": lineup.ENGINE, "generatedAt": _iso(now), "channels": out}, max_age=30)
+
+
+@router.get("/api/public/manifests/{slug}/v{v}.json")
+def public_manifest(slug: str, v: int, request: Request):
+    _guard(request)
+    with session_scope() as s:
+        ch = _channel(s, slug)
+        row = s.scalar(select(LineupVersion).where(LineupVersion.channel_id == ch.id, LineupVersion.v == v))
+        if row is None:
+            raise HTTPException(404, "unknown version", headers=CORS)
+        return _json(lineup.manifest_json(s, ch, row), max_age=86400)  # a published version never changes
+
+
+@router.get("/api/public/live.json")
+def public_live(request: Request):
+    """Who is watching what, and the newest version per channel."""
+    _guard(request)
+    now = utcnow()
+    viewers = {st["slug"]: st["viewers"] for st in manager.status() if st.get("slug")}
+    with session_scope() as s:
+        latest = {}
+        for ch in _channels(s):
+            row = s.scalar(select(LineupVersion).where(LineupVersion.channel_id == ch.id).order_by(LineupVersion.v.desc()).limit(1))
+            if row is not None:
+                latest[ch.slug] = row.v
+        return _json({"at": _iso(now), "byChannel": viewers, "versions": latest,
+                      "publicVersionSum": sum(latest.values())}, max_age=5)
 
 
 @router.get("/api/public/channels/{slug}/now")

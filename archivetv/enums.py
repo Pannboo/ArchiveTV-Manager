@@ -60,6 +60,7 @@ class ScheduleMode(StrEnum):
     SEQUENTIAL = "sequential"
     SHUFFLE = "shuffle"
     BLOCK = "block"
+    LINEUP = "lineup"  # versioned manifests, spelunkr-style timeline (lineup.py)
 
 
 class PlaybackFormat(StrEnum):

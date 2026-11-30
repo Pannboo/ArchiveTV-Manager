@@ -108,5 +108,5 @@ def test_channel_editing_blocks_logo_settings(api, session):
     assert settings.transcode_height == 1080
     assert api.patch("/api/v1/settings", json={"youtube_api_key": "x"}).status_code == 400  # secrets are not tunables
     assert api.delete(f"/api/v1/channels/{cid}", params={"confirm": "wrong"}).status_code == 400
-    assert api.delete(f"/api/v1/channels/{cid}", params={"confirm": "kids"}).json() == {"deleted": cid}
+    assert api.delete(f"/api/v1/channels/{cid}", params={"confirm": "kids"}).json()["deleted"] == cid
     assert "resources" in api.get("/api/v1/dashboard").json()

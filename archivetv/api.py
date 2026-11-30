@@ -18,13 +18,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 
-from . import catchup, jobs, logos, monitor, themes
+from . import catchup, jobs, lineup, logos, monitor, themes
 from .catalogue import assign_to_channel, item_eligibility, iptv_status, is_schedulable, set_review_status, speed_fields
 from .config import settings
 from .db import session_scope, utcnow
 from .discovery import run_rule, validate_items
 from .enums import ChannelRole, EntryKind, PlaybackFormat, ReviewStatus, RuleKind, ScheduleMode
-from .models import CatchupSession, Channel, ChannelItem, DiscoveryRule, MediaItem, MediaSource, ScheduleEntry
+from .models import CatchupSession, Channel, ChannelItem, ChannelPack, DiscoveryRule, MediaItem, MediaSource, ScheduleEntry
 from .providers import get_provider, provider_labels
 from .scheduler import RETENTION_CHOICES, extend, history_days, record_version, regenerate, to_local
 from .stream import manager
@@ -92,6 +92,8 @@ class ChannelIn(BaseModel):
     catchup_days: Literal[1, 3, 7, 14, 30] = 7
     breaks_enabled: bool = False
     break_seconds: int = Field(12, ge=4, le=120)
+    bump_every_minutes: int = Field(30, ge=0, le=240)
+    bumps: list = Field(default_factory=list, description="Lineup bump deck: [{id, slides: [{text}], date_range?}]")
 
 
 class ChannelPatch(BaseModel):
@@ -115,6 +117,8 @@ class ChannelPatch(BaseModel):
     break_seconds: int | None = Field(None, ge=4, le=120)
     card_theme: str | None = Field(None, description="A look from /meta 'looks', or 'auto'")
     break_style: Literal["auto", "lineup", "bumper"] | None = None
+    bump_every_minutes: int | None = Field(None, ge=0, le=240)
+    bumps: list | None = Field(None, description="Lineup bump deck: [{id, slides: [{text}], date_range?}]")
     rule_ids: list[int] | None = None
 
 
@@ -173,6 +177,9 @@ def channel_out(ch: Channel, s) -> dict:
         "items": len(ch.items), "now_playing": cur.title if cur else None,
         "breaks_enabled": bool(ch.breaks_enabled), "break_seconds": ch.break_seconds,
         "card_theme": ch.card_theme or "auto", "break_style": ch.break_style or "auto",
+        "bump_every_minutes": ch.bump_every_minutes if ch.bump_every_minutes is not None else 30,
+        "bumps": ch.bumps or [],
+        "pack_id": pack.id if (pack := s.scalar(select(ChannelPack).where(ChannelPack.channel_id == ch.id))) else None,
     }
 
 
@@ -314,8 +321,9 @@ def create_channel(body: ChannelIn):
         tvg = (body.tvg_id or f"{slug}.archivetv").strip()
         if s.scalar(select(Channel.id).where(or_(Channel.slug == slug, Channel.tvg_id == tvg))):
             raise HTTPException(409, "slug or tvg_id already in use")
-        ch = Channel(slug=slug, tvg_id=tvg, seed=secrets.token_hex(4),
-                     **body.model_dump(exclude={"slug", "tvg_id"}))
+        data = body.model_dump(exclude={"slug", "tvg_id"})
+        data["bumps"] = lineup.clean_deck(data.get("bumps"))
+        ch = Channel(slug=slug, tvg_id=tvg, seed=secrets.token_hex(4), **data)
         s.add(ch)
         s.flush()
         if logos.needs_generated(ch):
@@ -345,12 +353,22 @@ def patch_channel(channel_id: int, body: ChannelPatch):
             ch.rules = list(s.scalars(select(DiscoveryRule).where(DiscoveryRule.id.in_(rule_ids))).all()) if rule_ids else []
         if "card_theme" in changes and changes["card_theme"] not in {c["key"] for c in themes.choices()}:
             raise HTTPException(400, "unknown look")
-        breaks_changed = any(k in changes and changes[k] != getattr(ch, k) for k in ("breaks_enabled", "break_seconds"))
+        if "bumps" in changes:
+            changes["bumps"] = lineup.clean_deck(changes["bumps"])
+        mode_changed = "mode" in changes and changes["mode"] != ch.mode
+        breaks_changed = any(k in changes and changes[k] != getattr(ch, k)
+                             for k in ("breaks_enabled", "break_seconds", "bump_every_minutes", "bumps"))
         redraw = any(k in changes and changes[k] != getattr(ch, k) for k in ("name", "number", "card_theme"))
         for k, v in changes.items():
             setattr(ch, k, v)
         s.flush()
-        if breaks_changed and ch.enabled:
+        if mode_changed and ch.mode == ScheduleMode.LINEUP and ch.enabled:
+            lineup.start(s, ch, actor="admin")  # takes over when the programme on air ends
+        elif mode_changed and ch.enabled:
+            regenerate(s, ch, actor="admin")
+        elif breaks_changed and ch.enabled and ch.mode == ScheduleMode.LINEUP:
+            lineup.publish(s, ch, reason="breaks_changed", actor="admin")  # takes over at the next boundary
+        elif breaks_changed and ch.enabled:
             # Breaks sit between programmes: rebuild what's upcoming (the
             # programme on air now is kept).
             regenerate(s, ch, actor="admin")

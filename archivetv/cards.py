@@ -27,6 +27,7 @@ spot, which needs no licence.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import random
 import shutil
@@ -112,6 +113,8 @@ class CardSpec:
     style: str = "lineup"  # "lineup" (static UP NEXT card) or "bumper" (animated, bumpers.py)
     clip: ClipSource | None = None  # bumper preview of the next programme
     logo_path: str | None = None  # the channel's logo file, for the bumper's corner bug
+    # "slides" style (lineup bump breaks): (text, start s, end s, part) per slide.
+    slides: list[tuple[str, float, float, str]] = field(default_factory=list)
 
 
 # ------------------------------------------------------------------ music
@@ -173,10 +176,33 @@ def _title(e: ScheduleEntry) -> str:
     return e.title
 
 
+def bump_card(s: Session, ch: Channel, e: ScheduleEntry) -> CardSpec:
+    """A lineup bump break: the channel's slides, then the station's, over music."""
+    st = e.state or {}
+    seed = str_seed(f"{ch.slug}:{st.get('bump')}:{e.start.isoformat()}")
+    look = themes.for_channel(s, ch)
+    slides = [(str(t), float(a), float(b), str(p)) for t, a, b, p in st.get("slides") or []]
+    card = CardSpec(seed, ch.name, ch.number, ch.name.upper(), [], "", pick_music(seed), themes.accent(look, ch), look,
+                    style="slides", slides=slides)
+    from . import logos
+
+    if ch.logo_file and (p := logos.path_for(ch.logo_file)) is not None:
+        card.logo_path = str(p)
+    return card
+
+
+def str_seed(text: str) -> int:
+    return int(hashlib.sha1(text.encode()).hexdigest()[:8], 16)
+
+
 def break_card(s: Session, ch: Channel, e: ScheduleEntry) -> CardSpec:
     """Card for a BREAK entry: the next three programmes, read from the
-    schedule now (so a rebuilt schedule never shows a stale lineup)."""
+    schedule now (so a rebuilt schedule never shows a stale lineup).
+    Lineup bump breaks are text slides instead (bump_card)."""
     from .scheduler import to_local
+
+    if (e.state or {}).get("card") == "bump":
+        return bump_card(s, ch, e)
 
     upcoming = s.scalars(
         select(ScheduleEntry)
@@ -232,9 +258,11 @@ def preview_clip(e: ScheduleEntry) -> ClipSource | None:
             return None
     else:
         return None
+    from .lineup import in_point
+
     dur = (e.end - e.start).total_seconds()
     off = dur * 0.25 if dur < 240 else min(max(60.0, dur * 0.25), dur - 60)
-    return ClipSource(target, round(off, 1))
+    return ClipSource(target, round(off + in_point(e), 1))
 
 
 # ------------------------------------------------------------ thumbnails
@@ -415,6 +443,8 @@ def render(card: CardSpec, duration: float, offset: float = 0.0, *, drawtext: bo
         from .bumpers import render_bumper
 
         return render_bumper(card, duration, offset, drawtext=drawtext, gradients=gradients, rate=rate)
+    if card.style == "slides":
+        return render_slides(card, duration, offset, drawtext=drawtext, gradients=gradients, rate=rate)
     th = card.theme
     rng = random.Random(f"card:{card.seed}")
     rate = rate or []
@@ -523,4 +553,75 @@ def render(card: CardSpec, duration: float, offset: float = 0.0, *, drawtext: bo
         cur = "headed"
     finish = _finish(th) + [f"trim=0:{d:.3f}", "setpts=PTS-STARTPTS", "format=yuv420p"]
     graph.append(f"[{cur}]" + ",".join(finish) + "[v]")
+    return CardRender(inputs, ";".join(graph), work)
+
+
+def render_slides(card: CardSpec, duration: float, offset: float = 0.0, *, drawtext: bool = True,
+                  gradients: bool = True, rate: list[str] | None = None) -> CardRender:
+    """A bump break: the channel's name, then each slide's text centred on
+    the look's panel, fading in and out on its own slot, over the music bed.
+    The accent bars stay on the right as the station's signature."""
+    th = card.theme
+    rate = rate or []
+    d = max(0.1, duration)
+    full = d + offset
+    work = Path(tempfile.mkdtemp(prefix="atv-bump-"))
+    font = _font(th.font)
+    o = f"{offset:.3f}"
+
+    def window(a: float, b: float, fade: float = 0.35) -> str:
+        t = f"(t+{o})"
+        return (f"alpha='if(lt({t},{a:.2f}),0,if(lt({t},{a + fade:.2f}),({t}-{a:.2f})/{fade},"
+                f"if(lt({t},{b - fade:.2f}),1,if(lt({t},{b:.2f}),({b:.2f}-{t})/{fade},0))))'")
+
+    def text(name: str, content: str, opts: str, a: float, b: float) -> str:
+        p = work / f"{name}.txt"
+        p.write_text(content, encoding="utf-8")
+        return f"drawtext=textfile='{_esc_path(str(p))}':expansion=none:{font}:{opts}:{window(a, b)}"
+
+    if gradients:
+        bg = (f"gradients=s={WIDTH}x{HEIGHT}:r={FPS}:c0={th.panel_top}:c1={th.panel_bottom}:nb_colors=2:"
+              f"x0=0:y0=0:x1={WIDTH}:y1={HEIGHT}:speed=0.0001:d={d:.3f}")
+    else:
+        bg = f"color=c={th.panel_bottom}:s={WIDTH}x{HEIGHT}:r={FPS}:d={d:.3f}"
+    inputs = rate + ["-f", "lavfi", "-i", bg]
+    if card.music is not None:
+        inputs += ["-stream_loop", "-1", "-ss", o] + rate + ["-i", str(card.music.path)]
+        apre = "[1:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.8"
+    else:
+        f1, f2, f3 = random.Random(f"bump:{card.seed}").choice(CHORDS)
+        t = f"(t+{o})"
+        swell = f"(0.65+0.35*sin(2*PI*0.2*{t}))"
+        left = f"0.05*(sin(2*PI*{f1}*{t})+sin(2*PI*{f2}*{t})+0.7*sin(2*PI*{f3}*{t}))*{swell}"
+        right = f"0.05*(sin(2*PI*{f1 * 1.003:.3f}*{t})+sin(2*PI*{f2 * 0.998:.3f}*{t})+0.7*sin(2*PI*{f3}*{t}))*{swell}"
+        inputs += ["-f", "lavfi", "-i", f"aevalsrc=exprs={left}|{right}:s=48000:d={d:.3f}"]
+        apre = "[1:a]aecho=0.8:0.6:180|330:0.25|0.15,lowpass=f=2400"
+    afade = [f"afade=t=in:d={0.8 - offset:.2f}"] if offset < 0.75 else []
+    afade.append(f"afade=t=out:st={max(0.0, full - 1.2 - offset):.2f}:d=1.2")
+    graph = [f"{apre},{','.join(afade)},atrim=0:{d:.3f}[a]"]
+
+    graph.append(bars_layer(th, card.accent, WIDTH, HEIGHT, (BAR_BLACK, BAR_ACCENT, BAR_GREY), SLANT) + "[bars]")
+    v = ["[0:v]format=yuv420p"]
+    if drawtext:
+        first = min((a for _, a, _, _ in card.slides), default=full)
+        ident = (f"{card.number}  " if card.number is not None else "") + card.channel.upper()
+        v.append(text("ident", _wrap(ident, 18, 2), f"fontsize=96:fontcolor={th.headline}:line_spacing=10:"
+                      f"x=(900-tw)/2:y=(h-th)/2", 0.0, max(0.8, first)))
+        for i, (content, a, b, part) in enumerate(card.slides):
+            body = _wrap(content, 22, 4)
+            lines = body.count("\n") + 1
+            size = 64 if lines <= 2 else 50
+            col = th.ink if part == "channel" else th.ink_dim
+            v.append(text(f"s{i}", body, f"fontsize={size}:fontcolor={col}:line_spacing=12:x=(900-tw)/2:y=(h-th)/2", a, b))
+        last = max((b for _, _, b, _ in card.slides), default=0.0)
+        if last < full:
+            v.append(text("outro", card.channel.upper(), f"fontsize=72:fontcolor={th.headline}:x=(900-tw)/2:y=(h-th)/2",
+                          last, full + 1))
+        if card.music is not None:
+            v.append(text("music", _wrap("♪ " + card.music.credit, 60, 1),
+                          f"fontsize=20:fontcolor={th.ink_dim}:x={TIME_X}:y=674", 0.0, full + 1))
+    graph.append(",".join(v) + "[panel]")
+    graph.append("[panel][bars]overlay=0:0:shortest=1[barred]")
+    finish = _finish(th) + [f"trim=0:{d:.3f}", "setpts=PTS-STARTPTS", "format=yuv420p"]
+    graph.append("[barred]" + ",".join(finish) + "[v]")
     return CardRender(inputs, ";".join(graph), work)

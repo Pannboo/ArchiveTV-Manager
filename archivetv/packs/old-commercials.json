@@ -6,7 +6,7 @@
   "description": "Reels of vintage television advertising. Rights are often unclear, so finds wait for review.",
   "look": "vhs",
   "logo_text": "ADS",
-  "order": "shuffle",
+  "order": "lineup",
   "policy": "inbox",
   "target_hours": 30,
   "break_seconds": 6,
@@ -36,5 +36,56 @@
     }
   ],
   "author": "ArchiveTV starter packs",
-  "version": 2
+  "version": 3,
+  "bump_every_minutes": 15,
+  "bumps": [
+    {
+      "id": "old-001",
+      "slides": [
+        {
+          "text": "Act now."
+        }
+      ]
+    },
+    {
+      "id": "old-002",
+      "slides": [
+        {
+          "text": "Operators are not standing by."
+        }
+      ]
+    },
+    {
+      "id": "old-003",
+      "slides": [
+        {
+          "text": "Batteries not included."
+        }
+      ]
+    },
+    {
+      "id": "old-004",
+      "slides": [
+        {
+          "text": "Ask your parents first."
+        }
+      ]
+    },
+    {
+      "id": "old-005",
+      "slides": [
+        {
+          "text": "But wait, there's more."
+        }
+      ]
+    },
+    {
+      "id": "old-006",
+      "slides": [
+        {
+          "text": "Prices from a different century."
+        }
+      ]
+    }
+  ]
 }

@@ -6,7 +6,7 @@
   "description": "Classic television comedy. Rights vary by episode, so finds wait for review.",
   "look": "vhs",
   "logo_text": "SITCOM",
-  "order": "shuffle",
+  "order": "lineup",
   "policy": "inbox",
   "target_hours": 80,
   "theme": "Television situation comedies and comedy shows, 1950s-1980s",
@@ -37,5 +37,51 @@
     }
   ],
   "author": "ArchiveTV starter packs",
-  "version": 2
+  "version": 3,
+  "bump_every_minutes": 30,
+  "bumps": [
+    {
+      "id": "sit-001",
+      "slides": [
+        {
+          "text": "We'll be right back."
+        }
+      ]
+    },
+    {
+      "id": "sit-002",
+      "slides": [
+        {
+          "text": "Filmed before a live studio audience."
+        },
+        {
+          "text": "Probably."
+        }
+      ]
+    },
+    {
+      "id": "sit-003",
+      "slides": [
+        {
+          "text": "Laugh track sold separately."
+        }
+      ]
+    },
+    {
+      "id": "sit-004",
+      "slides": [
+        {
+          "text": "Same couch. Different decade."
+        }
+      ]
+    },
+    {
+      "id": "sit-005",
+      "slides": [
+        {
+          "text": "Stay tuned."
+        }
+      ]
+    }
+  ]
 }

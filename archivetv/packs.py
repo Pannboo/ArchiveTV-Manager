@@ -115,7 +115,11 @@ class PackSpec(BaseModel):
     look: str | None = None  # break-card and logo look (themes.py); None = guessed from the name
     logo_text: str | None = Field(None, max_length=10)  # the drawn logo's wordmark, e.g. "NOIR"
     break_style: Literal["lineup", "bumper"] | None = None  # None = the look's default
-    order: Literal["shuffle", "sequential"] = "shuffle"
+    # "lineup": versioned running order with bump breaks (lineup.py), the
+    # always-on station engine; "shuffle"/"sequential": the rolling scheduler.
+    order: Literal["shuffle", "sequential", "lineup"] = "shuffle"
+    bump_every_minutes: int = Field(30, ge=0, le=240)  # lineup: a bump break after about this long
+    bumps: list = Field(default_factory=list, max_length=200)  # lineup: the channel's bump deck
     policy: PackPolicy = PackPolicy.INBOX
     target_hours: float = Field(100, ge=1, le=10000)
     refresh_days: int = Field(7, ge=1, le=90)  # weekly freshness: re-check, look for new uploads, rotate
@@ -240,6 +244,12 @@ def install(s: Session, spec: PackSpec, *, theme_check: bool = False, actor: str
     installed pack of the same id is updated in place (its channel, items
     and history are kept)."""
     pack = s.scalar(select(ChannelPack).where(ChannelPack.key == spec.id))
+    if pack is not None and pack.channel_id is None:
+        # Its channel was deleted (older versions left the pack behind):
+        # clear the leftover and install afresh, recreating the channel.
+        uninstall(s, pack, actor=actor)
+        s.flush()
+        pack = None
     if pack is not None and not upgrade:
         raise PackError(409, f"pack '{spec.id}' is already installed")
     if pack is None:
@@ -259,7 +269,14 @@ def install(s: Session, spec: PackSpec, *, theme_check: bool = False, actor: str
         ch = pack.channel
         if ch is None:
             raise PackError(409, "the pack's channel was deleted; uninstall the pack and install it again")
-    ch.mode = ScheduleMode.SEQUENTIAL if spec.order == "sequential" else ScheduleMode.SHUFFLE
+    new_mode = {"sequential": ScheduleMode.SEQUENTIAL, "lineup": ScheduleMode.LINEUP}.get(spec.order, ScheduleMode.SHUFFLE)
+    to_lineup = new_mode == ScheduleMode.LINEUP and ch.mode != ScheduleMode.LINEUP and ch.id is not None
+    ch.mode = new_mode
+    ch.bump_every_minutes = spec.bump_every_minutes
+    if spec.bumps and (pack.id is None or not pack.spec or not ch.bumps):
+        from .lineup import clean_deck
+
+        ch.bumps = clean_deck(spec.bumps)  # an upgrade keeps a deck the admin edited
     ch.breaks_enabled = spec.breaks
     ch.break_seconds = spec.break_seconds
     if spec.repeat_avoid is not None:
@@ -283,6 +300,10 @@ def install(s: Session, spec: PackSpec, *, theme_check: bool = False, actor: str
         ch.logo_url = spec.logo_url
     _apply_rules_and_blocks(s, pack, spec, ch)
     s.flush()
+    if to_lineup and upgrade:
+        from . import lineup
+
+        lineup.start(s, ch, actor=actor)  # an existing channel moves to the lineup engine
     from . import logos
 
     try:
