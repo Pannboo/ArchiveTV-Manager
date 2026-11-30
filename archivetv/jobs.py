@@ -14,10 +14,10 @@ from apscheduler.triggers.interval import IntervalTrigger
 from sqlalchemy import delete, or_, select, text
 
 from . import cache, logos, monitor, packs
-from .catalogue import IPTV_TYPES
+from .catalogue import IPTV_TYPES, home_viewing_sweep, tidy_catalogue_titles
 from .config import settings
 from .db import backup_database, engine, session_scope, utcnow
-from .discovery import due_rules, notify, refresh_stale, run_rule
+from .discovery import due_rules, notify, refresh_stale, regroup_archive, regroup_due, run_rule
 from .enums import Eligibility, EntryKind, RightsStatus
 from .models import (
     AuditLog, CatchupSession, Channel, ChannelItem, PlaybackEvent, PlaybackSource, ScheduleEntry, ScheduleVersion, StreamSession,
@@ -30,6 +30,9 @@ last_run: dict[str, str] = {}
 
 
 async def discovery_tick() -> None:
+    if regroup_due():
+        # One-off: fold Archive items an older import split per encoding.
+        await regroup_archive()
     for rid in due_rules():
         try:
             res = await run_rule(rid)
@@ -40,6 +43,12 @@ async def discovery_tick() -> None:
 
 def schedule_tick() -> None:
     with session_scope() as s:
+        n = tidy_catalogue_titles(s)  # one-off per TITLES_VERSION
+        if n:
+            log.info("tidied %d catalogue titles", n)
+        n = home_viewing_sweep(s)
+        if n:
+            log.info("home viewing: %d approved YouTube video(s) can now air", n)
         for ch in s.scalars(select(Channel).where(Channel.enabled.is_(True))).all():
             if not ch.logo_file and logos.needs_generated(ch):
                 try:

@@ -49,6 +49,14 @@ TUNABLES: dict[str, tuple[type, str, str]] = {
                           "Proof of concept outside the specification: you decide what you may rebroadcast."),
     "youtube_stream_max_height": (int, "YouTube stream max resolution",
                                   "Highest YouTube resolution to pick, e.g. 720 or 1080 (H.264 is remuxed, so higher costs bandwidth, not CPU)"),
+    "youtube_home_viewing": (bool, "Home viewing: approved YouTube videos air",
+                             "This station only plays inside your home, so a YouTube video plays much as if you'd opened it on "
+                             "youtube.com: approving it is enough, with no separate rebroadcast-rights step, and auto-air packs air "
+                             "their YouTube finds. Internet Archive finds still need a public-domain or Creative Commons licence. "
+                             "Leave off if the station is reachable from outside your home"),
+    "youtube_keyless": (bool, "Keyless YouTube discovery (yt-dlp)",
+                        "Without an API key, list playlists, channels and searches and read video details with yt-dlp, "
+                        "politely and one request at a time. Same logged-out pages a browser sees; no cookies or account"),
     "youtube_unofficial": (bool, "Unofficial YouTube discovery (no key)",
                            "Use ytscrape (YouTube's private API) for search and channel rules while no API key is set. "
                            "Metadata only; may conflict with YouTube's Terms of Service and can break. The official API is used once a key is added."),

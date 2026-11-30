@@ -6,7 +6,7 @@
   "description": "Creature features, flying saucers and atomic-age B-movies from the Internet Archive's public-domain film collections.",
   "look": "creature",
   "logo_text": "MONSTER",
-  "order": "shuffle",
+  "order": "lineup",
   "policy": "auto_air",
   "target_hours": 150,
   "theme": "Monster, creature, horror and science-fiction feature films, mostly 1930s-1970s B-movies",
@@ -57,5 +57,60 @@
     }
   ],
   "author": "ArchiveTV starter packs",
-  "version": 2
+  "version": 3,
+  "bump_every_minutes": 0,
+  "bumps": [
+    {
+      "id": "mon-001",
+      "slides": [
+        {
+          "text": "Keep watching the skies."
+        }
+      ]
+    },
+    {
+      "id": "mon-002",
+      "slides": [
+        {
+          "text": "It came from the archive."
+        }
+      ]
+    },
+    {
+      "id": "mon-003",
+      "slides": [
+        {
+          "text": "Do not adjust your set."
+        },
+        {
+          "text": "It's adjusting you."
+        }
+      ]
+    },
+    {
+      "id": "mon-004",
+      "slides": [
+        {
+          "text": "They're here."
+        }
+      ]
+    },
+    {
+      "id": "mon-005",
+      "slides": [
+        {
+          "text": "Rubber suits. Real fear."
+        }
+      ]
+    },
+    {
+      "id": "mon-006",
+      "slides": [
+        {
+          "text": "Late show. Lights low."
+        }
+      ]
+    }
+  ],
+  "voice": "A late-night creature-feature host with a flashlight under the chin, delighted by rubber suits and flying saucers."
 }

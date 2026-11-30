@@ -39,5 +39,52 @@
     }
   ],
   "author": "ArchiveTV starter packs",
-  "version": 2
+  "version": 3,
+  "bump_every_minutes": 30,
+  "bumps": [
+    {
+      "id": "new-001",
+      "slides": [
+        {
+          "text": "The world in motion."
+        }
+      ]
+    },
+    {
+      "id": "new-002",
+      "slides": [
+        {
+          "text": "News of the day."
+        },
+        {
+          "text": "Some day, anyway."
+        }
+      ]
+    },
+    {
+      "id": "new-003",
+      "slides": [
+        {
+          "text": "Pictures from everywhere."
+        }
+      ]
+    },
+    {
+      "id": "new-004",
+      "slides": [
+        {
+          "text": "And now, the week in review."
+        }
+      ]
+    },
+    {
+      "id": "new-005",
+      "slides": [
+        {
+          "text": "History, as it happened."
+        }
+      ]
+    }
+  ],
+  "voice": "A brisk mid-century newsreel announcer, crisp and confident, with the odd wink at how the future turned out."
 }

@@ -20,7 +20,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 
-from . import appsettings, cards, catchup, jobs, logos, monitor, themes, ytstream
+from . import appsettings, cards, catchup, channels, jobs, lineup, logos, monitor, themes, ytstream
 from .api import _channel, _detail, _iso, _item, channel_out, entry_out, media_out, require_api, rule_out
 from .catalogue import (
     IPTV_TYPES,
@@ -297,6 +297,13 @@ def media_status(item_id: int, body: StatusIn, user: str = Depends(require_api))
         set_review_status(s, it, body.status, actor=user, note=body.note)
         s.flush()
         return _detail(s, it)
+
+
+@router.post("/media/regroup")
+async def media_regroup():
+    """Fold Archive items that were split into one item per encoding."""
+    from .discovery import regroup_archive
+    return await regroup_archive()
 
 
 @router.post("/media/{item_id}/refresh")
@@ -591,6 +598,7 @@ def channel_detail(channel_id: int, request: Request):
             "items": [{"id": ci.id, "media_item_id": ci.media_item_id, "title": ci.media_item.title if ci.media_item else None,
                        "role": ci.role, "position": ci.position, "duration": ci.media_item.duration if ci.media_item else None,
                        "review_status": ci.media_item.review_status if ci.media_item else None,
+                       "in_s": ci.in_s, "out_s": ci.out_s,
                        "schedulable": bool(ci.media_item and is_schedulable(ci.media_item))} for ci in ch.items],
             "blocks": [{"id": b.id, "name": b.name, "days": b.days, "start_time": b.start_time, "end_time": b.end_time,
                         "tag_filter": b.tag_filter, "mode": b.mode} for b in ch.blocks],
@@ -599,18 +607,90 @@ def channel_detail(channel_id: int, request: Request):
 
 
 @router.delete("/channels/{channel_id}")
-async def delete_channel(channel_id: int, confirm: str):
-    """Delete a channel (catalogue items are untouched). ``confirm`` must equal its slug."""
+async def delete_channel(channel_id: int, confirm: str, user: str = Depends(require_api)):
+    """Delete a channel (catalogue items are untouched). ``confirm`` must equal
+    its slug. A pack's channel takes the pack with it, so it can be reinstalled."""
+    try:
+        return await channels.delete_channel(channel_id, confirm, actor=user)
+    except channels.ChannelError as e:
+        raise HTTPException(e.status, e.message)
+
+
+@router.post("/channels/{channel_id}/recreate")
+async def recreate_channel(channel_id: int, confirm: str, clear_items: bool = False, user: str = Depends(require_api)):
+    """Start a channel over from now: new seed, upcoming schedule and lineup
+    versions discarded, a fresh timeline (aired history stays). With
+    ``clear_items`` the running order is emptied too (a pack channel keeps
+    its own finds and refills). ``confirm`` must equal the slug."""
+    try:
+        return await channels.recreate_channel(channel_id, confirm, clear_items=clear_items, actor=user)
+    except channels.ChannelError as e:
+        raise HTTPException(e.status, e.message)
+
+
+# -------------------------------------------------------------- lineup engine
+
+@router.get("/channels/{channel_id}/lineup")
+def channel_lineup(channel_id: int, at: datetime | None = None):
+    """A lineup channel's published versions, what is on air and the next
+    segments as the engine computes them."""
     with session_scope() as s:
         ch = _channel(s, channel_id)
-        if confirm != ch.slug:
-            raise HTTPException(400, "confirm must equal the channel slug")
-    st = manager.streams.get(channel_id)
-    if st:
-        await st.stop()
+        rows = lineup.load_versions(s, ch.id)
+        eng = lineup.Engine(ch.slug, [lineup.Version.from_row(r) for r in rows])
+        t = lineup.dt_to_ms(at.replace(tzinfo=None) if at else utcnow())
+        segs = []
+        for sg in eng.segments(t, t + 6 * 3600 * 1000):
+            segs.append({"kind": sg.kind, "v": sg.v, "cycle": sg.cycle, "start": _iso(lineup._ms_to_dt(sg.start_ms)),
+                         "seconds": round(sg.dur_ms / 1000, 3), "item": (sg.item or {}).get("id"),
+                         "title": (sg.item or {}).get("title"),
+                         "bump": [sg.channel_bump["id"], sg.station_bump["id"]] if sg.channel_bump and sg.station_bump else None})
+            if len(segs) >= 40:
+                break
+        return {"mode": ch.mode, "versions": [lineup.version_summary(r, ch.slug) for r in rows],
+                "block": lineup.block_config(ch), "bump_every_minutes": ch.bump_every_minutes,
+                "channel_bumps": lineup.clean_deck(ch.bumps), "default_bumps": not lineup.clean_deck(ch.bumps),
+                "station_bumps": len(lineup.station_deck()), "segments": segs}
+
+
+class BumpDraftIn(BaseModel):
+    count: int = Field(20, ge=1, le=40)
+
+
+@router.post("/channels/{channel_id}/bumps/draft")
+async def draft_bumps(channel_id: int, body: BumpDraftIn | None = None):
+    """Draft bumps in the channel's voice with the AI backend. Nothing is
+    saved: the admin edits the draft and saves it with the channel."""
+    from . import ai
+
+    if not ai.available():
+        raise HTTPException(409, "no AI backend configured (Settings → AI helpers)")
     with session_scope() as s:
-        s.delete(s.get(Channel, channel_id))
-    return {"deleted": channel_id}
+        ch = _channel(s, channel_id)
+        name, desc, voice = ch.name, ch.description, ch.voice
+        existing = [[sl["text"] for sl in b["slides"]] for b in lineup.clean_deck(ch.bumps)]
+    try:
+        bumps = await ai.draft_bumps(name, desc, voice, (body.count if body else 20), existing)
+    except ai.AIError as e:
+        raise HTTPException(502, f"AI drafting failed: {e}")
+    return {"bumps": bumps, "backend": ai.backend()}
+
+
+class LineupPublishIn(BaseModel):
+    reshuffle: bool = False
+
+
+@router.post("/channels/{channel_id}/lineup/publish")
+def lineup_publish(channel_id: int, body: LineupPublishIn | None = None, user: str = Depends(require_api)):
+    """Publish a new version now (it takes over at the next boundary)."""
+    with session_scope() as s:
+        ch = _channel(s, channel_id)
+        if ch.mode != ScheduleMode.LINEUP:
+            raise HTTPException(409, "switch the channel to lineup mode first")
+        row = lineup.publish(s, ch, reason="manual", actor=user, force=True, reshuffle=bool(body and body.reshuffle))
+        if row is None:
+            raise HTTPException(409, "nothing to publish: the channel has no schedulable programmes")
+        return lineup.version_summary(row, ch.slug)
 
 
 class ChannelItemsIn(BaseModel):
@@ -632,6 +712,8 @@ def add_channel_items(channel_id: int, body: ChannelItemsIn, request: Request):
 class ChannelItemPatch(BaseModel):
     role: ChannelRole | None = None
     position: int | None = None
+    in_s: int | None = Field(None, ge=0, description="Lineup trim: start this many seconds in")
+    out_s: int | None = Field(None, ge=0, description="Lineup trim: stop at this second (0 or null = the end)")
 
 
 @router.patch("/channels/{channel_id}/items/{ci_id}")
@@ -641,7 +723,10 @@ def patch_channel_item(channel_id: int, ci_id: int, body: ChannelItemPatch, requ
         if ci is None or ci.channel_id != channel_id:
             raise HTTPException(404, "unknown channel item")
         for k, v in body.model_dump(exclude_unset=True).items():
-            setattr(ci, k, v)
+            setattr(ci, k, v or None if k in ("in_s", "out_s") else v)
+        s.flush()
+        if ci.channel.mode == ScheduleMode.LINEUP and ci.channel.enabled:
+            lineup.publish(s, ci.channel, reason="item_changed")  # trims and order apply from the next boundary
     return channel_detail(channel_id, request)
 
 
@@ -871,6 +956,7 @@ def get_settings(request: Request):
 async def patch_settings(values: dict[str, str | int | bool | None]):
     """Update admin-tunable (non-secret) settings."""
     lab_before = settings.packs_air_everything
+    home_before = settings.youtube_home_viewing
     unknown = set(values) - set(appsettings.TUNABLES)
     if unknown:
         raise HTTPException(400, f"unknown settings: {', '.join(sorted(unknown))}")
@@ -890,6 +976,17 @@ async def patch_settings(values: dict[str, str | int | bool | None]):
     errors = appsettings.save(merged)
     if errors:
         raise HTTPException(400, "; ".join(errors))
+    if settings.youtube_home_viewing and not home_before:
+        # Home viewing on: approved YouTube videos air, and auto-air packs air the YouTube finds they held back.
+        import asyncio
+
+        from . import packs
+        from .catalogue import home_viewing_sweep
+
+        with session_scope() as s:
+            home_viewing_sweep(s)
+        _background.add(t := asyncio.create_task(packs.reapply_all(), name="packs-home-viewing"))
+        t.add_done_callback(_background.discard)
     if settings.packs_air_everything and not lab_before:
         # Lab mode on: air what auto-air packs have been holding back, now.
         import asyncio

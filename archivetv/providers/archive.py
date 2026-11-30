@@ -40,7 +40,14 @@ FORMAT_PRIORITY: dict[str, tuple[int, bool]] = {
     "mpeg1": (75, False),
 }
 VIDEO_EXTS = {".mp4", ".m4v", ".mkv", ".webm", ".mpeg", ".mpg", ".mov", ".ogv", ".avi", ".wmv", ".ts"}
-_STEM_SUFFIX = re.compile(r"(?:[._-](?:\d+kb|edit|hires|ia|hd|sd|ipod|archive))+$", re.I)
+# Encoding/quality tags uploaders append to alternative copies of one video
+# (``film_512kb``, ``film_256k``, ``film_vcd``, ``film.divx``...).
+_STEM_SUFFIX = re.compile(
+    r"(?:[ ._-](?:\d+kb?|\d{3,4}p|edit|hires|lowres|ia|hd|sd|hq|lq|ipod|archive|vcd|svcd|dvd|divx|xvid|"
+    r"[hx]\.?264|[hx]\.?265|mpeg[124]?|mp4|ogv|webm))+$",
+    re.I,
+)
+_STEM_EXTS = VIDEO_EXTS | {".ia", ".divx", ".xvid", ".flv", ".3gp", ".asf", ".rm", ".rmvb"}
 _SXXEXX = re.compile(r"[Ss](\d{1,2})[ ._-]?[Ee](\d{1,3})")
 
 
@@ -78,10 +85,55 @@ def _first(v: Any) -> str | None:
 
 def normalise_stem(name: str) -> str:
     base = name.rsplit("/", 1)[-1]
-    while "." in base and ("." + base.rsplit(".", 1)[1].lower()) in VIDEO_EXTS | {".ia"}:
+    while "." in base and ("." + base.rsplit(".", 1)[1].lower()) in _STEM_EXTS:
         base = base.rsplit(".", 1)[0]
-    base = _STEM_SUFFIX.sub("", base)
+    base = _STEM_SUFFIX.sub("", base) or base
     return base.lower()
+
+
+_TRACK = re.compile(r"^\s*\d{1,3}\s*[-._)]?\s+")
+_TRAIL_YEAR = re.compile(r"[\s(\[]*\b((?:18|19|20)\d\d)\b[)\]]?\s*$")
+_GENERIC = re.compile(r"^(part|pt|episode|ep|reel|disc|disk|tape|side|chapter|track|video|clip|file)\b", re.I)
+
+
+def clean_file_title(name: str) -> str:
+    """A readable title from a file name: ``01_Congo_Jazz_1930.divx`` →
+    ``Congo Jazz (1930)``."""
+    base = name.rsplit("/", 1)[-1]
+    while "." in base and ("." + base.rsplit(".", 1)[1].lower()) in _STEM_EXTS:
+        base = base.rsplit(".", 1)[0]
+    base = re.sub(r"\.\d{3,4}$", "", base)  # ".360" resolution tails
+    base = _STEM_SUFFIX.sub("", base) or base
+    base = re.sub(r"\s*\[[0-9A-Fa-f]{6,}\]", "", base)  # release hashes
+    base = re.sub(r"[_]+", " ", base)
+    base = re.sub(r"\s+", " ", base).strip(" -.")
+    year = None
+    m = _TRAIL_YEAR.search(base)
+    if m and m.start() > 0:
+        year, base = m.group(1), base[: m.start()].strip(" -.,")
+    base = _TRACK.sub("", base) or base
+    if base and base[0].islower():
+        base = base[0].upper() + base[1:]
+    return f"{base} ({year})" if year else base
+
+
+def video_title(item_title: str, file: dict) -> str:
+    """Title for one video of a multi-video Archive item: the file's own
+    title when it has one, else its cleaned name; a generic name ("Part 2")
+    keeps the item title in front."""
+    own = str(file.get("title") or "").strip()
+    t = own or clean_file_title(file["name"])
+    words = re.findall(r"[A-Za-z]{2,}", t)
+    if len(words) < 2 or _GENERIC.match(t):
+        return f"{item_title} — {t}"
+    return t
+
+
+def group_key(name: str) -> str:
+    """Loosest form of a file stem: encodings and punctuation ignored, so
+    ``twinkle, twinkle`` and ``twinkle twinkle`` are the same video."""
+    stem = normalise_stem(name)
+    return re.sub(r"[^a-z0-9]+", "", stem) or stem
 
 
 def _escape_term(s: str) -> str:
@@ -179,8 +231,14 @@ class ArchiveProvider(MediaProvider):
 
     async def get_metadata(self, media_id: str) -> MediaRecord | None:
         identifier = media_id.split("/", 1)[0]
-        for rec in await self.get_item_records(identifier):
+        recs = await self.get_item_records(identifier)
+        for rec in recs:
             if rec.external_id == media_id:
+                return rec
+        # Ids from before encodings were grouped (e.g. ``ITEM/film_256k``).
+        want = group_key(media_id.split("/", 1)[-1])
+        for rec in recs:
+            if group_key(rec.external_id.split("/", 1)[-1]) == want:
                 return rec
         return None
 
@@ -242,7 +300,7 @@ def records_from_metadata(data: dict[str, Any]) -> list[MediaRecord]:
         orig = f.get("original")
         if isinstance(orig, str) and orig in parent:
             union(f["name"], orig)
-        stem = normalise_stem(f["name"])
+        stem = group_key(f["name"])
         if stem in stems:
             union(f["name"], stems[stem])
         else:
@@ -304,8 +362,7 @@ def records_from_metadata(data: dict[str, Any]) -> list[MediaRecord]:
         stem = normalise_stem(primary["name"])
         title = item_title
         if multi:
-            ftitle = primary.get("title") or primary["name"].rsplit("/", 1)[-1].rsplit(".", 1)[0]
-            title = f"{item_title} — {ftitle}"
+            title = video_title(item_title, primary)
         m = _SXXEXX.search(primary["name"])
         records.append(
             MediaRecord(

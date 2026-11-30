@@ -6,7 +6,7 @@
   "description": "Golden-age animated shorts: theatrical cartoons that have passed into the public domain.",
   "look": "toon",
   "logo_text": "TOONS",
-  "order": "shuffle",
+  "order": "lineup",
   "policy": "auto_air",
   "target_hours": 60,
   "breaks": true,
@@ -49,5 +49,66 @@
     }
   ],
   "author": "ArchiveTV starter packs",
-  "version": 2
+  "version": 3,
+  "bump_every_minutes": 20,
+  "bumps": [
+    {
+      "id": "car-001",
+      "slides": [
+        {
+          "text": "Ink and paint."
+        },
+        {
+          "text": "Frame by frame."
+        }
+      ]
+    },
+    {
+      "id": "car-002",
+      "slides": [
+        {
+          "text": "Somebody drew every one of these."
+        },
+        {
+          "text": "By hand."
+        }
+      ]
+    },
+    {
+      "id": "car-003",
+      "slides": [
+        {
+          "text": "No cel left behind."
+        }
+      ]
+    },
+    {
+      "id": "car-004",
+      "slides": [
+        {
+          "text": "That's not all, folks."
+        }
+      ]
+    },
+    {
+      "id": "car-005",
+      "slides": [
+        {
+          "text": "Cartoons. Forever."
+        }
+      ]
+    },
+    {
+      "id": "car-006",
+      "slides": [
+        {
+          "text": "The rubber hose era called."
+        },
+        {
+          "text": "We picked up."
+        }
+      ]
+    }
+  ],
+  "voice": "A fond, slightly mischievous projectionist who knows every gag by heart and loves the ink, the rubber hose and the jazz."
 }

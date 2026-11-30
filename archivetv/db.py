@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -10,6 +11,8 @@ from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from .config import settings
+
+log = logging.getLogger(__name__)
 
 
 class Base(DeclarativeBase):
@@ -54,15 +57,37 @@ def migrate(eng) -> None:
 
     cfg = Config()
     cfg.set_main_option("script_location", "archivetv:migrations")
-    with eng.begin() as conn:
+    with eng.connect() as conn:
         tables = set(inspect(conn).get_table_names())
         if tables and "alembic_version" not in tables:
             raise RuntimeError(
                 f"{settings.db_path} was created by a pre-2.0 development build without migrations; "
                 "move it aside to start with a fresh database"
             )
-        cfg.attributes["connection"] = conn
-        command.upgrade(cfg, "head")
+        conn.commit()
+        # SQLite rebuilds a table for some schema changes (Alembic batch mode:
+        # copy, drop the old table, rename). With foreign keys enforced, that
+        # DROP cascades into every table pointing at it, deleting their rows.
+        # Foreign keys can only be switched off outside a transaction.
+        sqlite = eng.dialect.name == "sqlite"
+        if sqlite:
+            conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            conn.commit()
+            if conn.exec_driver_sql("PRAGMA foreign_keys").scalar():
+                raise RuntimeError("could not switch SQLite foreign keys off for the migration")
+            conn.commit()
+        try:
+            with conn.begin():
+                cfg.attributes["connection"] = conn
+                command.upgrade(cfg, "head")
+                if sqlite:
+                    bad = conn.exec_driver_sql("PRAGMA foreign_key_check").all()
+                    if bad:
+                        log.warning("database migration left %d rows pointing at missing parents: %s", len(bad), bad[:5])
+        finally:
+            if sqlite:
+                conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+                conn.commit()
 
 
 def engine():

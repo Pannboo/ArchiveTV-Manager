@@ -8,6 +8,7 @@ os.environ.setdefault("ATV_MEDIA_DIR", str(_tmp / "media"))
 os.environ.setdefault("ATV_JOBS_ENABLED", "0")
 os.environ.setdefault("ATV_ADMIN_PASSWORD", "test-password")
 os.environ.setdefault("ATV_LOG_FORMAT", "text")
+os.environ.setdefault("ATV_YOUTUBE_KEYLESS", "0")  # tests never reach YouTube through yt-dlp
 
 import pytest  # noqa: E402
 
@@ -42,3 +43,15 @@ def session():
 @pytest.fixture()
 def fixtures_dir() -> Path:
     return Path(__file__).parent / "fixtures"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_providers():
+    """Tests that install a fake provider (set_provider) must not leak it
+    into later tests."""
+    from archivetv import providers
+
+    before = dict(providers._registry)
+    yield
+    providers._registry.clear()
+    providers._registry.update(before)

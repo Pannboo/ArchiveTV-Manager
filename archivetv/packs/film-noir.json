@@ -6,7 +6,7 @@
   "description": "Crime, detectives and doomed romance in black and white.",
   "look": "noir",
   "logo_text": "NOIR",
-  "order": "shuffle",
+  "order": "lineup",
   "policy": "auto_air",
   "target_hours": 120,
   "theme": "Film noir and crime dramas: detectives, gangsters, femmes fatales, mostly 1940s-1950s",
@@ -44,5 +44,66 @@
     }
   ],
   "author": "ArchiveTV starter packs",
-  "version": 2
+  "version": 3,
+  "bump_every_minutes": 0,
+  "bumps": [
+    {
+      "id": "fil-001",
+      "slides": [
+        {
+          "text": "The city never sleeps."
+        }
+      ]
+    },
+    {
+      "id": "fil-002",
+      "slides": [
+        {
+          "text": "Neither do we."
+        }
+      ]
+    },
+    {
+      "id": "fil-003",
+      "slides": [
+        {
+          "text": "Somebody always knows something."
+        }
+      ]
+    },
+    {
+      "id": "fil-004",
+      "slides": [
+        {
+          "text": "Rain on the window."
+        },
+        {
+          "text": "Another reel in the can."
+        }
+      ]
+    },
+    {
+      "id": "fil-005",
+      "slides": [
+        {
+          "text": "It was a dark and stormy night."
+        },
+        {
+          "text": "It still is."
+        }
+      ]
+    },
+    {
+      "id": "fil-006",
+      "slides": [
+        {
+          "text": "Trust nobody."
+        },
+        {
+          "text": "Except the schedule."
+        }
+      ]
+    }
+  ],
+  "voice": "A tired night-shift narrator in a rain-soaked city: clipped sentences, cigarette smoke, nobody quite innocent."
 }

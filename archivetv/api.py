@@ -18,13 +18,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 
-from . import catchup, jobs, logos, monitor, themes
+from . import catchup, jobs, lineup, logos, monitor, themes
 from .catalogue import assign_to_channel, item_eligibility, iptv_status, is_schedulable, set_review_status, speed_fields
 from .config import settings
 from .db import session_scope, utcnow
 from .discovery import run_rule, validate_items
 from .enums import ChannelRole, EntryKind, PlaybackFormat, ReviewStatus, RuleKind, ScheduleMode
-from .models import CatchupSession, Channel, ChannelItem, DiscoveryRule, MediaItem, MediaSource, ScheduleEntry
+from .models import CatchupSession, Channel, ChannelItem, ChannelPack, DiscoveryRule, MediaItem, MediaSource, ScheduleEntry
 from .providers import get_provider, provider_labels
 from .scheduler import RETENTION_CHOICES, extend, history_days, record_version, regenerate, to_local
 from .stream import manager
@@ -92,6 +92,14 @@ class ChannelIn(BaseModel):
     catchup_days: Literal[1, 3, 7, 14, 30] = 7
     breaks_enabled: bool = False
     break_seconds: int = Field(12, ge=4, le=120)
+    bump_every_minutes: int = Field(30, ge=0, le=240)
+    bumps: list = Field(default_factory=list, description="Lineup bump deck: [{id, slides: [{text}], date_range?}]")
+    voice: str | None = Field(None, max_length=600, description="How the channel talks (guides drafted bumps)")
+    series_run: int | None = Field(None, ge=0, le=12, description="Lineup: episodes per show run (null = about two hours, 0 = off)")
+    ads_channel_id: int | None = Field(None, description="Lineup: channel whose items are the commercials")
+    ad_seconds: int = Field(0, ge=0, le=600, description="Lineup: commercial pod length (0 = none)")
+    on_screen: Literal["off", "bug", "bug_next"] = "off"
+    signoff: dict | None = Field(None, description='Nightly closedown, e.g. {"start": "02:00", "end": "06:00"}')
 
 
 class ChannelPatch(BaseModel):
@@ -115,6 +123,14 @@ class ChannelPatch(BaseModel):
     break_seconds: int | None = Field(None, ge=4, le=120)
     card_theme: str | None = Field(None, description="A look from /meta 'looks', or 'auto'")
     break_style: Literal["auto", "lineup", "bumper"] | None = None
+    bump_every_minutes: int | None = Field(None, ge=0, le=240)
+    bumps: list | None = Field(None, description="Lineup bump deck: [{id, slides: [{text}], date_range?}]")
+    voice: str | None = Field(None, max_length=600, description="How the channel talks (guides drafted bumps)")
+    series_run: int | None = Field(None, ge=0, le=12, description="Lineup: episodes per show run (null = about two hours, 0 = off)")
+    ads_channel_id: int | None = None
+    ad_seconds: int | None = Field(None, ge=0, le=600)
+    on_screen: Literal["off", "bug", "bug_next"] | None = None
+    signoff: dict | None = Field(None, description='Nightly closedown, e.g. {"start": "02:00", "end": "06:00"}; {} to remove')
     rule_ids: list[int] | None = None
 
 
@@ -173,6 +189,11 @@ def channel_out(ch: Channel, s) -> dict:
         "items": len(ch.items), "now_playing": cur.title if cur else None,
         "breaks_enabled": bool(ch.breaks_enabled), "break_seconds": ch.break_seconds,
         "card_theme": ch.card_theme or "auto", "break_style": ch.break_style or "auto",
+        "bump_every_minutes": ch.bump_every_minutes if ch.bump_every_minutes is not None else 30,
+        "bumps": ch.bumps or [], "voice": ch.voice, "series_run": ch.series_run,
+        "ads_channel_id": ch.ads_channel_id, "ad_seconds": ch.ad_seconds or 0, "on_screen": ch.on_screen or "off",
+        "signoff": ch.signoff or None,
+        "pack_id": pack.id if (pack := s.scalar(select(ChannelPack).where(ChannelPack.channel_id == ch.id))) else None,
     }
 
 
@@ -314,8 +335,9 @@ def create_channel(body: ChannelIn):
         tvg = (body.tvg_id or f"{slug}.archivetv").strip()
         if s.scalar(select(Channel.id).where(or_(Channel.slug == slug, Channel.tvg_id == tvg))):
             raise HTTPException(409, "slug or tvg_id already in use")
-        ch = Channel(slug=slug, tvg_id=tvg, seed=secrets.token_hex(4),
-                     **body.model_dump(exclude={"slug", "tvg_id"}))
+        data = body.model_dump(exclude={"slug", "tvg_id"})
+        data["bumps"] = lineup.clean_deck(data.get("bumps"))
+        ch = Channel(slug=slug, tvg_id=tvg, seed=secrets.token_hex(4), **data)
         s.add(ch)
         s.flush()
         if logos.needs_generated(ch):
@@ -324,6 +346,18 @@ def create_channel(body: ChannelIn):
             except RuntimeError:
                 pass
         return channel_out(ch, s)
+
+
+_HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+def _clean_signoff(v: dict | None) -> dict | None:
+    if not v:
+        return None
+    start, end = str(v.get("start") or ""), str(v.get("end") or "")
+    if not _HHMM.match(start) or not _HHMM.match(end) or start == end:
+        raise HTTPException(400, "signoff needs start and end times as HH:MM (24-hour), and they must differ")
+    return {"start": start, "end": end}
 
 
 def _channel(s, channel_id: int) -> Channel:
@@ -345,15 +379,39 @@ def patch_channel(channel_id: int, body: ChannelPatch):
             ch.rules = list(s.scalars(select(DiscoveryRule).where(DiscoveryRule.id.in_(rule_ids))).all()) if rule_ids else []
         if "card_theme" in changes and changes["card_theme"] not in {c["key"] for c in themes.choices()}:
             raise HTTPException(400, "unknown look")
-        breaks_changed = any(k in changes and changes[k] != getattr(ch, k) for k in ("breaks_enabled", "break_seconds"))
+        if "bumps" in changes:
+            changes["bumps"] = lineup.clean_deck(changes["bumps"])
+        if "signoff" in changes:
+            changes["signoff"] = _clean_signoff(changes["signoff"])
+        if changes.get("ads_channel_id") is not None:
+            if changes["ads_channel_id"] == ch.id or s.get(Channel, changes["ads_channel_id"]) is None:
+                raise HTTPException(400, "ads must come from another existing channel")
+        runs_changed = "series_run" in changes and changes["series_run"] != ch.series_run
+        signoff_changed = "signoff" in changes and changes["signoff"] != ch.signoff
+        mode_changed = "mode" in changes and changes["mode"] != ch.mode
+        breaks_changed = any(k in changes and changes[k] != getattr(ch, k)
+                             for k in ("breaks_enabled", "break_seconds", "bump_every_minutes", "bumps", "ads_channel_id", "ad_seconds"))
         redraw = any(k in changes and changes[k] != getattr(ch, k) for k in ("name", "number", "card_theme"))
         for k, v in changes.items():
             setattr(ch, k, v)
         s.flush()
-        if breaks_changed and ch.enabled:
+        if mode_changed and ch.mode == ScheduleMode.LINEUP and ch.enabled:
+            lineup.start(s, ch, actor="admin")  # takes over when the programme on air ends
+        elif mode_changed and ch.enabled:
+            regenerate(s, ch, actor="admin")
+        elif runs_changed and ch.enabled and ch.mode == ScheduleMode.LINEUP:
+            lineup.publish(s, ch, reason="runs_changed", actor="admin", force=True, reshuffle=True)
+        elif breaks_changed and ch.enabled and ch.mode == ScheduleMode.LINEUP:
+            lineup.publish(s, ch, reason="breaks_changed", actor="admin")  # takes over at the next boundary
+        elif breaks_changed and ch.enabled:
             # Breaks sit between programmes: rebuild what's upcoming (the
             # programme on air now is kept).
             regenerate(s, ch, actor="admin")
+        if signoff_changed and ch.enabled and not mode_changed:
+            if ch.mode == ScheduleMode.LINEUP:
+                lineup.rematerialise(s, ch)
+            else:
+                regenerate(s, ch, actor="admin")
         if (redraw or "logo_url" in changes) and logos.needs_generated(ch):
             try:
                 logos.generate(s, ch)  # keep a drawn logo in step with the name, number and look

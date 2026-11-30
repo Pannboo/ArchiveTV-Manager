@@ -284,6 +284,10 @@ def extend(s: Session, channel: Channel, now: datetime | None = None, days: int 
     """Append entries until the schedule reaches now + days. Returns entries added."""
     now = now or utcnow()
     horizon = now + timedelta(days=settings.schedule_days if days is None else days)
+    if channel.mode == ScheduleMode.LINEUP:
+        from . import lineup
+
+        return lineup.extend(s, channel, now, horizon)
     last = last_entry(s, channel.id)
     if last is None:
         t, state = floor_hour(now), {}
@@ -330,6 +334,14 @@ def record_version(s: Session, channel: Channel, reason: str, changed_from: date
     return v
 
 
+def media_offset(e: ScheduleEntry, at: datetime) -> float:
+    """Seconds into the media file for time ``at`` within entry ``e``:
+    the time since the entry started plus its in-point (lineup trims)."""
+    from .lineup import in_point
+
+    return max(0.0, (at - e.start).total_seconds()) + in_point(e)
+
+
 def entry_still_valid(e: ScheduleEntry, s: Session) -> bool:
     if e.kind in GENERATED_KINDS:
         return True
@@ -355,6 +367,8 @@ def maintain(s: Session, channel: Channel, now: datetime | None = None) -> dict:
     now = now or utcnow()
     if not channel.enabled:
         return {"rebuilt_from": None, "added": 0}
+    if channel.mode == ScheduleMode.LINEUP:
+        return _maintain_lineup(s, channel, now)
     gen = Generator(s, channel)
     cur = current_entry(s, channel.id, now)
     if cur is not None and cur.kind == EntryKind.SLATE and gen.has_programmes:
@@ -388,9 +402,34 @@ def maintain(s: Session, channel: Channel, now: datetime | None = None) -> dict:
     return {"rebuilt_from": rebuild_at, "added": added}
 
 
+def _maintain_lineup(s: Session, channel: Channel, now: datetime) -> dict:
+    """Lineup channels never rewrite their timeline in place: a change to
+    what may air (a new find, a programme gone ineligible, new bumps)
+    publishes a new version that takes over at the next boundary."""
+    from . import lineup
+
+    row = lineup.publish(s, channel, reason="pool_changed", now=now)
+    if row is None and lineup.roll_due(s, channel, now):
+        row = lineup.publish(s, channel, reason="roll", now=now, force=True)  # same order, fresh epoch
+    added = extend(s, channel, now)
+    record_version(s, channel, "extend", None, added)
+    prune_before = now - timedelta(days=history_days(channel))
+    s.execute(delete(ScheduleEntry).where(ScheduleEntry.channel_id == channel.id, ScheduleEntry.end < prune_before))
+    return {"rebuilt_from": lineup._ms_to_dt(row.effective_at_ms) if row else None, "added": added,
+            "version": row.v if row else None}
+
+
 def regenerate(s: Session, channel: Channel, now: datetime | None = None, actor: str = "admin") -> int:
-    """Discard upcoming entries (keeping what is on air now) and rebuild."""
+    """Discard upcoming entries (keeping what is on air now) and rebuild.
+    A lineup channel publishes a freshly shuffled version instead."""
     now = now or utcnow()
+    if channel.mode == ScheduleMode.LINEUP:
+        from . import lineup
+
+        before = s.scalar(select(func.count()).select_from(ScheduleEntry).where(ScheduleEntry.channel_id == channel.id)) or 0
+        lineup.publish(s, channel, reason="regenerate", actor=actor, now=now, force=True, reshuffle=True)
+        after = s.scalar(select(func.count()).select_from(ScheduleEntry).where(ScheduleEntry.channel_id == channel.id)) or 0
+        return max(0, after - before)
     cur = current_entry(s, channel.id, now)
     cut = cur.end if cur else now
     removed = truncate_from(s, channel, cut)

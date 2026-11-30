@@ -6,7 +6,7 @@
   "description": "Educational, industrial and social-guidance films from the Prelinger Archives.",
   "look": "classroom",
   "logo_text": "CLASS",
-  "order": "shuffle",
+  "order": "lineup",
   "policy": "auto_air",
   "target_hours": 120,
   "public_domain_collections": [
@@ -49,5 +49,63 @@
     }
   ],
   "author": "ArchiveTV starter packs",
-  "version": 2
+  "version": 3,
+  "bump_every_minutes": 30,
+  "bumps": [
+    {
+      "id": "cla-001",
+      "slides": [
+        {
+          "text": "Please take your seats."
+        }
+      ]
+    },
+    {
+      "id": "cla-002",
+      "slides": [
+        {
+          "text": "There will be a quiz."
+        }
+      ]
+    },
+    {
+      "id": "cla-003",
+      "slides": [
+        {
+          "text": "This film has been approved"
+        },
+        {
+          "text": "for classroom use."
+        }
+      ]
+    },
+    {
+      "id": "cla-004",
+      "slides": [
+        {
+          "text": "Lights off. Projector on."
+        }
+      ]
+    },
+    {
+      "id": "cla-005",
+      "slides": [
+        {
+          "text": "Duck. Cover. Rewind."
+        }
+      ]
+    },
+    {
+      "id": "cla-006",
+      "slides": [
+        {
+          "text": "Remember: safety first."
+        },
+        {
+          "text": "Then the next reel."
+        }
+      ]
+    }
+  ],
+  "voice": "A deadpan substitute teacher reading the film notes aloud, quietly amused by how sure of themselves these films were."
 }

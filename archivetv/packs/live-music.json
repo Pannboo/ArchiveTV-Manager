@@ -6,7 +6,7 @@
   "description": "Full sets and live sessions released on YouTube under Creative Commons. Needs a YouTube API key; with experimental YouTube streaming on, they can air through the relay. Uploaders sometimes mislabel licences, so finds wait for review.",
   "look": "concert",
   "logo_text": "LIVE",
-  "order": "shuffle",
+  "order": "lineup",
   "policy": "inbox",
   "target_hours": 40,
   "theme": "Live music performances: concerts, full sets and live sessions",
@@ -25,5 +25,52 @@
     }
   ],
   "author": "ArchiveTV starter packs",
-  "version": 1
+  "version": 2,
+  "bump_every_minutes": 0,
+  "bumps": [
+    {
+      "id": "liv-001",
+      "slides": [
+        {
+          "text": "Turn it up."
+        }
+      ]
+    },
+    {
+      "id": "liv-002",
+      "slides": [
+        {
+          "text": "The band's tuning."
+        },
+        {
+          "text": "Give them a second."
+        }
+      ]
+    },
+    {
+      "id": "liv-003",
+      "slides": [
+        {
+          "text": "No encores were harmed."
+        }
+      ]
+    },
+    {
+      "id": "liv-004",
+      "slides": [
+        {
+          "text": "Live, and still live."
+        }
+      ]
+    },
+    {
+      "id": "liv-005",
+      "slides": [
+        {
+          "text": "Next set coming up."
+        }
+      ]
+    }
+  ],
+  "voice": "A friendly sound engineer at the side of the stage, all warm-up chatter and respect for the band."
 }

@@ -54,7 +54,7 @@ The compose file never touches Dispatcharr: no shared volumes, no database acces
 
 ## Adding ArchiveTV to Dispatcharr
 
-Dispatcharr (verified against **0.33.0**) only passes catch-up through for **Xtream Codes** accounts. ArchiveTV therefore exposes a small Xtream Codes-compatible upstream interface, and that is the recommended integration.
+Dispatcharr (verified against **0.33.0**; 0.34.1 release notes checked) only passes catch-up through for **Xtream Codes** accounts. ArchiveTV therefore exposes a small Xtream Codes-compatible upstream interface, and that is the recommended integration.
 
 ### 1. Xtream Codes account (live + catch-up)
 
@@ -76,6 +76,9 @@ Stream ids are ArchiveTV's internal channel ids and never change. Refreshing the
 - **System settings → Catch-up** must be enabled (the default), and so must the per-user catch-up option for each user.
 - **No recordings:** ArchiveTV never records, but Dispatcharr's DVR can. Check that nothing targets ArchiveTV channels under recordings, recurring rules and series rules (`/api/channels/recordings/`, `/recurring-rules/`, `/series-rules/`).
 - **Stream profile:** the default proxy profile works. ArchiveTV already outputs MPEG-TS (H.264 + AAC 48 kHz).
+- **Use Dispatcharr 0.34 or later** if your channels mix picture sizes. A lineup channel switches between 1280×720 cards, programmes passed through at their own size (a 360×240 commercial, a 1080p YouTube video) and re-encoded programmes when the logo is on. 0.34 made Dispatcharr's output profiles and fMP4 follow those mid-stream changes. MPEG-TS output was already fine. If a player still stumbles at a change, set that channel's **Stream output** to *transcode* in ArchiveTV, so everything leaves at one size.
+- **EPG refresh:** a lineup publishes a new running order when finds arrive, trims change or titles are tidied. It takes over at the next programme start, so the guide for later today can change. Set the ArchiveTV EPG source's refresh interval to a few hours (2–4) so Dispatcharr's guide keeps up. Past programmes never change, so catch-up is unaffected.
+- **Recreate, don't delete and reinstall:** stream ids are ArchiveTV channel ids. **Recreate** keeps the id, so Dispatcharr's channel keeps its stream. Deleting a channel (or a pack's channel) and installing it again gives it a new id. After the next account refresh, Dispatcharr drops the old stream and you add the new one to your channel.
 
 ### 3. Plain M3U (live only, optional)
 
@@ -227,6 +230,22 @@ A channel pack is a shareable recipe that builds a channel and keeps it filled. 
 | Saturday Morning | Archive `vhsvault` home recordings + YouTube | review | toon |
 | Live Music | YouTube, Creative Commons uploads only | review | concert |
 
+## Lineup channels (always-on station engine)
+
+A channel in **lineup** mode works like an always-on cable station. It publishes a running order (a *version*) on a fixed clock, and everyone who tunes in lands on the same second. Programmes play in that order in cycles. Inside a block of about `bump_every_minutes` an "up next" card sits between programmes, and at the end of a block a **bump break** airs: a few text slides from the channel's own deck, then one from the station's deck, then a closing **NEXT** slide with the coming programme's title and start time. Underneath runs a *sting*: a darkened, colour-washed clip of that next programme, with the channel's music. Seasonal bumps (`"date_range": ["12-01", "12-26"]`) join the deck in season.
+
+When the content changes (a pack's new find, a tape gone, new trims or bumps), a new version takes over at the next segment boundary and carries on with the programme that would have played next, so nobody sees a jump. Sources can be the Internet Archive and YouTube. Everything streams over IPTV as usual (Xtream, M3U/XMLTV, HLS, catch-up), and the engine's data is published at `/api/public/lineup.json`, `/api/public/manifests/<slug>/v<N>.json` and `/api/public/live.json`.
+
+The starter packs use lineup mode (`"order": "lineup"`) and bring their own bumps and a **voice**: one line on how the channel talks. On the channel page you can edit the bump deck (one bump per paragraph, one slide per line), press **Draft more with AI** to have your AI backend write 20 more in the channel's voice for you to edit, set trims per item to skip a tape's leader or tail, and publish or reshuffle a version.
+
+**Shows, commercials, graphics and closedown.** TV shows play in *runs*: a few episodes of one show in order, then another show, with films between (about two hours a run, or set "Episodes of a show in a row"). A channel can take its commercials from another channel (e.g. an Old Commercials pack): bump breaks then split around a decade-matched pod. "On-screen graphics" adds the channel logo in the corner, optionally with a NEXT strap in a programme's last minute (programmes are re-encoded for this). "Overnight closedown" signs the channel off after the last show before a set time, with colour bars until the first programme after the end time.
+
+**Pinned tapes.** A pack can list exact items it always carries, next to its searches: `"tapes": ["popeye_ali_baba", "youtube:VIDEOID", {"id": "betty_boop_minnie", "in_s": 12, "out_s": 400}]` (an Internet Archive identifier brings every video in that item). They go through the pack's rights policy like any find, keep their trims, and are never rested by the weekly rotation, so they are the curated heart of the channel while discovery keeps it fresh.
+
+**Recreate and delete.** The channel page can **recreate** a channel: a new seed, the upcoming schedule and lineup thrown away, and a fresh start from now, keeping aired history for catch-up. It can optionally drop the content too; a pack channel then refills from its own finds. **Deleting** a pack's channel also uninstalls the pack, so you can install it again from Packs.
+
+See [docs/LINEUP_ENGINE.md](docs/LINEUP_ENGINE.md) for how the engine works and how it relates to browser-side stations, and [docs/RESEARCH.md](docs/RESEARCH.md) for ideas taken from FieldStation42, Tunarr and ErsatzTV.
+
 ## Break cards, bumpers, looks and logos
 
 With breaks on (channel settings, and on by default for pack channels), a short generated break airs before each programme, 12 seconds by default. FFmpeg draws it live; nothing is stored. There are two styles:
@@ -236,7 +255,7 @@ With breaks on (channel settings, and on by default for pack channels), a short 
 
 The break style is a channel setting (also a pack field `break_style`). “Automatic” gives bumpers to the creature, toon, vhs and concert looks, and the lineup card to the rest. Thumbnails are fetched only from archive.org and YouTube's image hosts, kept in RAM and skipped if slow. The footer credits where the tapes come from (“via archive.org”, “via YouTube”).
 
-- **Music.** Put Creative Commons or public-domain tracks in `media/music` (`ATV_MUSIC_DIR`), with the on-screen credit as the first line of a sidecar file `<track>.txt`. Breaks rotate through them. Without any, breaks play a generated chord bed (soft pads on cards, plucked stabs on bumpers), which needs no licence.
+- **Music.** Put Creative Commons or public-domain tracks in `media/music` (`ATV_MUSIC_DIR`), with the on-screen credit as the first line of a sidecar file `<track>.txt`. Breaks rotate through them. For a channel's own sound, use a subfolder named after the channel (`media/music/cartoons/`), and decade folders (`media/music/cartoons/1930s/` or `media/music/1930s/`) to match the programme's era; the most specific folder with tracks wins. Without any, breaks play a generated chord bed (soft pads on cards, plucked stabs on bumpers), which needs no licence.
 - **Looks.** A channel's look sets the colours, type, bars and finish of its breaks and of its drawn logo: `broadcast`, `creature`, `toon`, `noir`, `frontier`, `newsreel`, `classroom`, `vhs` and `concert`. “Automatic” uses the pack's `look`, else a look matched from the channel's name and description, else `broadcast`. The channel page shows a preview still. Docker installs DejaVu Sans and Serif Condensed; `ATV_CARD_FONT` takes a fontconfig name or a `.ttf`/`.otf` path, for example an OFL display face in `/data`.
 - **Logos.** Every channel has a logo. An uploaded file wins, then a logo URL (the channel's own or its pack's). Otherwise ArchiveTV draws a station mark in the channel's look: a 512×512 transparent PNG with a shape, a wordmark and the channel number. The marks are leaning slabs (broadcast), a chunky shadowed block (toon), a glowing ring (creature), a framed plate (noir), a starred badge (frontier), a film countdown leader (newsreel), a numbered pill (classroom), sheared chrome type over stripes (vhs) and a record (concert). The wordmark is the pack's `logo_text` (e.g. `"NOIR"`), a short channel name, or its initials. A drawn logo is redrawn when the name, number or look changes.
 - Breaks are folded into the programme before them in XMLTV and the public guide. Catch-up and Start Over requests that land on a break mean the programme around it.
@@ -319,13 +338,15 @@ Usage is tracked, a reserve is kept for manual imports, and an exhausted quota p
 **Without a key**, pasting a single YouTube video link into *Import* still works through YouTube's official **oEmbed** endpoint (no key, no quota). It gives title, channel, thumbnail and the embedded player only:
 - Duration, description and restrictions stay unknown, and the item is flagged.
 - Embedding-disabled videos become reference-only; removed or private ones are marked unavailable.
-- Search, channel and playlist rules need the Data API key, unless you opt into unofficial discovery (below).
+- Without a key, search, channel and playlist rules use **keyless discovery with yt-dlp** (below), on by default.
 
 ### Airing YouTube videos
 
 YouTube streaming is on by default (`ATV_YOUTUBE_STREAMING`, or *Settings → Air YouTube videos*). YouTube items get a `youtube_stream` playback source, which yt-dlp resolves to YouTube's current stream addresses at play time. FFmpeg reads those directly, so nothing is downloaded or cached.
 
 - **The same gates as any source:** the item must be approved, the stream source must pass validation (FFprobe), and you must explicitly authorise its rights. Authorise only videos you are allowed to rebroadcast; that decision is yours.
+- **Home viewing** (`ATV_YOUTUBE_HOME_VIEWING`, or *Settings → Home viewing*): for a station that only plays inside your home. A YouTube video then plays much as if you'd opened it on youtube.com, so approving it is enough and auto-air packs air their YouTube finds. Switching it on clears videos already approved; anything you marked catalogue-only stays that way. Internet Archive finds still need a public-domain or Creative Commons licence. Leave it off if the station is reachable from outside your home.
+- **Show blocks:** YouTube uploads rarely say which show they belong to, so titles ("The Lone Ranger - …", "Bonanza S01E01 …", "Flash Gordon Chapter 3 …") and serial playlists are read for the show and the episode number. See [docs/YOUTUBE.md](docs/YOUTUBE.md).
 - **What it won't do:** log in or use cookies (so age-restricted, members-only and private videos fail), use proxies or bot-check workarounds, or play anything DRM-protected.
 - **Format:** YouTube serves video and audio separately, so FFmpeg gets two inputs. H.264 up to `ATV_YOUTUBE_STREAM_MAX_HEIGHT` (default 1080, also in Settings) is remuxed, and audio is normalised to AAC 48 kHz. 1080p60 is about 5.5 Mb/s per channel; higher resolutions cost bandwidth, not CPU. Catch-up and Start Over work like any other source.
 - **Fragility:** yt-dlp needs a JavaScript runtime for YouTube (Node is in the Docker image) and frequent updates, because YouTube changes often. When resolution fails, the usual failover moves the channel to its next eligible programme.
@@ -342,6 +363,14 @@ Paste a channel's live address, `https://www.youtube.com/@yourchannel/live` (or 
 - **When you're not live:** the source is marked offline and the channel falls back to its fallback programme, other eligible content, or the "off air" card. A background job rechecks offline live sources every minute, and once you go live it reschedules the channel automatically.
 - **Catch-up:** live programmes are never recorded, so they can't be replayed. Catch-up requests for them return "not available", and the guide lists them under the category "Live".
 - **Upcoming broadcasts** (scheduled but not started) count as offline until they begin.
+
+### Keyless discovery with yt-dlp (default without a key)
+
+`ATV_YOUTUBE_KEYLESS` (on by default, *Settings → Keyless YouTube discovery*) lists playlists, channels and searches with yt-dlp, which is already installed to play YouTube videos, and reads each new video's page for its details.
+
+- **Polite:** one request at a time, `ATV_YOUTUBE_UNOFFICIAL_INTERVAL` seconds apart. The same logged-out pages a browser sees, with no cookies, account or proxies. Ten new videos take about a minute.
+- **Playlists keep their order:** a playlist's name and each video's position are kept, so a serial uploaded as a playlist plays as a show in order.
+- **The official API wins** once you add a key. Keep yt-dlp up to date: YouTube changes often.
 
 ### Unofficial discovery without a key (opt-in)
 

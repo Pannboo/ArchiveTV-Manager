@@ -6,7 +6,7 @@
   "description": "Cowboys, outlaws and singing rangers: public-domain western features and serials.",
   "look": "frontier",
   "logo_text": "WEST",
-  "order": "shuffle",
+  "order": "lineup",
   "policy": "auto_air",
   "target_hours": 150,
   "theme": "Western feature films and serials: cowboys, frontier, outlaws, ranches",
@@ -45,5 +45,57 @@
     }
   ],
   "author": "ArchiveTV starter packs",
-  "version": 2
+  "version": 3,
+  "bump_every_minutes": 0,
+  "bumps": [
+    {
+      "id": "wes-001",
+      "slides": [
+        {
+          "text": "Saddle up."
+        }
+      ]
+    },
+    {
+      "id": "wes-002",
+      "slides": [
+        {
+          "text": "Ride on."
+        }
+      ]
+    },
+    {
+      "id": "wes-003",
+      "slides": [
+        {
+          "text": "Out where the West begins."
+        }
+      ]
+    },
+    {
+      "id": "wes-004",
+      "slides": [
+        {
+          "text": "Another town. Another stranger."
+        }
+      ]
+    },
+    {
+      "id": "wes-005",
+      "slides": [
+        {
+          "text": "The trail goes on."
+        }
+      ]
+    },
+    {
+      "id": "wes-006",
+      "slides": [
+        {
+          "text": "High noon, any hour."
+        }
+      ]
+    }
+  ],
+  "voice": "A weathered trail narrator by a campfire: dry humour, long horizons, few words."
 }

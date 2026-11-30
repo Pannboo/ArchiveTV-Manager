@@ -31,6 +31,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .catalogue import best_iptv_source, source_is_iptv_ok
+from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from .config import settings
@@ -38,6 +39,7 @@ from .db import session_scope, utcnow
 from .enums import GENERATED_KINDS, EntryKind, Eligibility, PlaybackFormat, PlaybackType
 from .models import Channel, PlaybackEvent, PlaybackSource, ScheduleEntry, StreamSession
 from .scheduler import current_entry, extend, maintain, record_version, truncate_from
+from .lineup import in_point
 from .security import FFMPEG_PROTOCOLS
 from . import cache, cards, relay, ytstream
 from .validator import forget_target, playable_target
@@ -107,6 +109,55 @@ class SegmentPlan:
     cache_only: bool = False  # slow source: air only from the finished download
     card: "cards.CardSpec | None" = None  # generated break card (see cards.py)
     render: "cards.CardRender | None" = None  # the card's FFmpeg inputs, built per run
+    overlay: "Overlay | None" = None  # on-screen graphics over a programme (forces a transcode)
+
+
+@dataclass
+class Overlay:
+    """Graphics drawn over a programme: the channel's logo bug in the
+    corner, and optionally a "NEXT" strap over the programme's last minute."""
+
+    logo_path: str | None
+    accent: str
+    strap: str | None = None  # "Next  Congo Jazz · 7.30 PM"
+    strap_from: float = 0.0  # seconds into this segment the strap appears
+    strap_to: float = 0.0
+
+
+STRAP_LEAD, STRAP_TAIL = 60.0, 6.0  # the "next" strap shows from a minute before a programme ends
+
+
+def overlay_filters(ov: "Overlay", w: int, h: int, drawtext: bool) -> str:
+    """-vf graph (``[in]...[out]``) that adds the logo bug and the strap to an
+    already scaled picture."""
+    parts = []
+    if ov.logo_path:
+        size = h // 9
+        parts.append(f"movie='{cards._esc_path(ov.logo_path)}',scale=-1:{size},format=rgba,colorchannelmixer=aa=0.55,"
+                     f"format=yuva420p[bug]")
+        parts.append(f"[pic][bug]overlay=W-w-{w // 28}:{h // 18}:format=yuv420,format=yuv420p[pic2]")
+        cur = "pic2"
+    else:
+        cur = "pic"
+    if ov.strap and drawtext:
+        work = settings.data_dir / "run" / "overlay"
+        work.mkdir(parents=True, exist_ok=True)
+        p = work / f"strap-{abs(hash((ov.strap, ov.strap_from)))}.txt"
+        p.write_text(ov.strap, encoding="utf-8")
+        a, b = ov.strap_from, ov.strap_to
+        fade = f"if(lt(t,{a:.2f}),0,if(lt(t,{a + 0.5:.2f}),(t-{a:.2f})/0.5,if(lt(t,{b - 0.5:.2f}),1,if(lt(t,{b:.2f}),({b:.2f}-t)/0.5,0))))"
+        y, bh = int(h * 0.80), int(h * 0.085)
+        size = int(bh * 0.46)
+        pad = (bh - size) // 2
+        # The strap's box is drawn by drawtext itself, so it always fits the text.
+        parts.append(
+            f"[{cur}]drawbox=x=0:y={y}:w={max(6, w // 110)}:h={bh}:color={ov.accent}@1:t=fill:enable='between(t,{a:.2f},{b:.2f})',"
+            f"drawtext=textfile='{cards._esc_path(str(p))}':expansion=none:{cards._font(None)}:fontsize={size}:"
+            f"fontcolor=white:box=1:boxcolor=black@0.62:boxborderw={pad}|{w // 40}:x={max(6, w // 110) + w // 40}:y={y + pad}:"
+            f"alpha='{fade}',format=yuv420p[out]")
+    else:
+        parts.append(f"[{cur}]null[out]")
+    return ";".join(parts)
 
 
 def readahead() -> float:
@@ -619,6 +670,8 @@ class ChannelStream:
                 return SegmentPlan(None, EntryKind.SLATE, f"{ch.name}", pos, 10.0, 0.0)
             offset = max(0.0, (pos - e.start).total_seconds())
             remaining = (e.end - pos).total_seconds()
+            if e.kind != EntryKind.SLATE:
+                offset += in_point(e)  # lineup trims: the programme starts this far into the file
             if remaining < 0.5:
                 self.emitted_until = e.end
                 return None
@@ -667,7 +720,39 @@ class ChannelStream:
         plan.cache_only = cache.must_wait(ps)
         if plan.live:
             plan.offset = 0.0
+        if (ch.on_screen or "off") != "off" and e.kind == EntryKind.PROGRAMME and self.on_screen_ok:
+            plan.overlay = self._overlay(ch, e, remaining)
+            if plan.overlay is not None:
+                plan.copy = plan.copy_audio = False  # graphics need the picture re-encoded
         return plan, snapshot
+
+    on_screen_ok = True  # catch-up replays don't carry live graphics (CatchupStream)
+
+    def _overlay(self, ch: Channel, e: ScheduleEntry, remaining: float) -> "Overlay | None":
+        from . import logos, themes
+        from .scheduler import to_local
+
+        logo = logos.path_for(ch.logo_file) if ch.logo_file else None
+        with session_scope() as s:
+            look = themes.for_channel(s, ch)
+            accent = themes.accent(look, ch)
+            ov = Overlay(str(logo) if logo else None, accent)
+            if ch.on_screen == "bug_next":
+                nxt = s.scalar(select(ScheduleEntry).where(ScheduleEntry.channel_id == ch.id, ScheduleEntry.start >= e.end,
+                                                           ScheduleEntry.kind == EntryKind.PROGRAMME)
+                               .order_by(ScheduleEntry.start).limit(1))
+                if nxt is not None:
+                    t, ap = cards._clock(to_local(nxt.start))
+                    title = cards._clean(nxt.title)
+                    title = title if len(title) <= 48 else title[:47].rstrip() + "…"
+                    ov.strap = f"NEXT   {title}   ·   {t} {ap}".strip()
+                    ov.strap_to = max(0.0, remaining - STRAP_TAIL)
+                    ov.strap_from = max(0.0, remaining - STRAP_LEAD)
+                    if ov.strap_to - ov.strap_from < 5:
+                        ov.strap = None
+        if ov.logo_path is None and ov.strap is None:
+            return None
+        return ov
 
     async def _resolve(self, plan: SegmentPlan, ps_snapshot: PlaybackSource | None) -> SegmentPlan | None:
         if plan.kind == "missing" or ps_snapshot is None:
@@ -901,6 +986,8 @@ class ChannelStream:
                     f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,"
                     "setsar=1,fps=25,format=yuv420p"
                 )
+                if plan.overlay is not None and not trial:
+                    vf = f"[in]{vf}[pic];" + overlay_filters(plan.overlay, w, h, drawtext)
                 cmd += [
                     "-vf", vf, "-c:v", "libx264", "-preset", st.transcode_preset, "-profile:v", "high",
                     "-b:v", st.transcode_video_bitrate, "-maxrate", st.transcode_video_bitrate, "-bufsize", "5M",

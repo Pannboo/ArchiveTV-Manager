@@ -43,7 +43,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
@@ -75,6 +75,23 @@ class PackRule(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
     max_results: int = Field(50, ge=1, le=500)
     policy: PackPolicy | None = None  # overrides the pack's policy for this rule
+
+
+class PackTape(BaseModel):
+    """A tape the pack always carries: an Internet Archive item identifier
+    (every video in it) or a YouTube video id, with optional trims."""
+    provider: Literal["archive", "youtube"] = "archive"
+    id: str = Field(..., min_length=1, max_length=200)
+    in_s: int | None = Field(None, ge=0)
+    out_s: int | None = Field(None, ge=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _short(cls, v: Any) -> Any:
+        if isinstance(v, str):  # "youtube:abc123" or a bare Archive identifier
+            provider, _, ident = v.partition(":") if v.startswith(("youtube:", "archive:")) else ("archive", "", v)
+            return {"provider": provider, "id": ident.strip()}
+        return v
 
 
 class PackBlock(BaseModel):
@@ -115,7 +132,17 @@ class PackSpec(BaseModel):
     look: str | None = None  # break-card and logo look (themes.py); None = guessed from the name
     logo_text: str | None = Field(None, max_length=10)  # the drawn logo's wordmark, e.g. "NOIR"
     break_style: Literal["lineup", "bumper"] | None = None  # None = the look's default
-    order: Literal["shuffle", "sequential"] = "shuffle"
+    # "lineup": versioned running order with bump breaks (lineup.py), the
+    # always-on station engine; "shuffle"/"sequential": the rolling scheduler.
+    order: Literal["shuffle", "sequential", "lineup"] = "shuffle"
+    bump_every_minutes: int = Field(30, ge=0, le=240)  # lineup: a bump break after about this long
+    bumps: list = Field(default_factory=list, max_length=200)  # lineup: the channel's bump deck
+    voice: str | None = Field(None, max_length=600)  # how the channel talks; guides AI-drafted bumps
+    series_run: int | None = Field(None, ge=0, le=12)  # lineup: episodes per show run (None = about two hours)
+    ads_from: str | None = None  # lineup: commercial pods from this installed pack's channel (e.g. "old-commercials")
+    ad_seconds: int = Field(0, ge=0, le=600)
+    on_screen: Literal["off", "bug", "bug_next"] = "off"
+    signoff: dict | None = None  # {"start": "02:00", "end": "06:00"}
     policy: PackPolicy = PackPolicy.INBOX
     target_hours: float = Field(100, ge=1, le=10000)
     refresh_days: int = Field(7, ge=1, le=90)  # weekly freshness: re-check, look for new uploads, rotate
@@ -126,6 +153,9 @@ class PackSpec(BaseModel):
     break_seconds: int = Field(12, ge=4, le=120)
     repeat_avoid: int | None = Field(None, ge=0, le=500)
     rules: list[PackRule] = Field(..., min_length=1, max_length=20)
+    # Pinned tapes: always fetched (through the pack's rights policy) and
+    # never rested by the weekly rotation. Curate the heart of a channel here.
+    tapes: list[PackTape] = Field(default_factory=list, max_length=500)
     blocks: list[PackBlock] = Field(default_factory=list, max_length=50)
 
     @field_validator("look")
@@ -221,9 +251,19 @@ def _apply_rules_and_blocks(s: Session, pack: ChannelPack, spec: PackSpec, ch: C
         pack.rules.append(rule)
         s.add(rule)
         rule.channels = [ch]
+    for provider in ("archive", "youtube"):
+        ids = list(dict.fromkeys(t.id for t in spec.tapes if t.provider == provider))
+        if ids:
+            rule = DiscoveryRule(name=f"{spec.name}: pinned tapes ({provider})"[:256], provider=provider, kind=RuleKind.VIDEO,
+                                 query=None, params={"pinned": ids}, max_results=len(ids), scan_interval_minutes=24 * 60,
+                                 enabled=True)
+            pack.rules.append(rule)
+            s.add(rule)
+            rule.channels = [ch]
     s.flush()
     for provider, src_ids in found_by.items():
-        heir = next((r for r in pack.rules if r.provider == provider), None)
+        heir = next((r for r in pack.rules if r.provider == provider and not (r.params or {}).get("pinned")), None) \
+            or next((r for r in pack.rules if r.provider == provider), None)
         if heir is not None:
             # An UPDATE statement, not attribute writes: deleting the old rules
             # nulled these links in the database (ON DELETE SET NULL) while the
@@ -240,6 +280,12 @@ def install(s: Session, spec: PackSpec, *, theme_check: bool = False, actor: str
     installed pack of the same id is updated in place (its channel, items
     and history are kept)."""
     pack = s.scalar(select(ChannelPack).where(ChannelPack.key == spec.id))
+    if pack is not None and pack.channel_id is None:
+        # Its channel was deleted (older versions left the pack behind):
+        # clear the leftover and install afresh, recreating the channel.
+        uninstall(s, pack, actor=actor)
+        s.flush()
+        pack = None
     if pack is not None and not upgrade:
         raise PackError(409, f"pack '{spec.id}' is already installed")
     if pack is None:
@@ -259,7 +305,23 @@ def install(s: Session, spec: PackSpec, *, theme_check: bool = False, actor: str
         ch = pack.channel
         if ch is None:
             raise PackError(409, "the pack's channel was deleted; uninstall the pack and install it again")
-    ch.mode = ScheduleMode.SEQUENTIAL if spec.order == "sequential" else ScheduleMode.SHUFFLE
+    new_mode = {"sequential": ScheduleMode.SEQUENTIAL, "lineup": ScheduleMode.LINEUP}.get(spec.order, ScheduleMode.SHUFFLE)
+    to_lineup = new_mode == ScheduleMode.LINEUP and ch.mode != ScheduleMode.LINEUP and ch.id is not None
+    ch.mode = new_mode
+    ch.bump_every_minutes = spec.bump_every_minutes
+    if spec.voice and not ch.voice:
+        ch.voice = spec.voice
+    if pack.id is None or not pack.spec:
+        # A new install takes the file's presentation choices; an upgrade keeps the admin's.
+        ch.series_run = spec.series_run
+        ch.on_screen = spec.on_screen
+        ch.signoff = spec.signoff or None
+        ch.ad_seconds = spec.ad_seconds
+    link_ads(s, pack, spec, ch)
+    if spec.bumps and (pack.id is None or not pack.spec or not ch.bumps):
+        from .lineup import clean_deck
+
+        ch.bumps = clean_deck(spec.bumps)  # an upgrade keeps a deck the admin edited
     ch.breaks_enabled = spec.breaks
     ch.break_seconds = spec.break_seconds
     if spec.repeat_avoid is not None:
@@ -283,6 +345,10 @@ def install(s: Session, spec: PackSpec, *, theme_check: bool = False, actor: str
         ch.logo_url = spec.logo_url
     _apply_rules_and_blocks(s, pack, spec, ch)
     s.flush()
+    if to_lineup and upgrade:
+        from . import lineup
+
+        lineup.start(s, ch, actor=actor)  # an existing channel moves to the lineup engine
     from . import logos
 
     try:
@@ -291,6 +357,15 @@ def install(s: Session, spec: PackSpec, *, theme_check: bool = False, actor: str
         log.warning("could not draw a logo for %s: %s", ch.slug, e)
     audit(s, None, "pack_upgrade" if upgrade else "pack_install", f"{spec.id} v{spec.version} -> channel {ch.slug}", actor)
     return pack
+
+
+def link_ads(s: Session, pack: ChannelPack, spec: PackSpec, ch: Channel) -> None:
+    """Take commercials from the pack named in ``ads_from`` once it is
+    installed (an admin's own choice of ads channel is kept)."""
+    if spec.ads_from and not ch.ads_channel_id:
+        src = s.scalar(select(ChannelPack).where(ChannelPack.key == spec.ads_from))
+        if src is not None and src.channel_id and src.channel_id != ch.id:
+            ch.ads_channel_id = src.channel_id
 
 
 def uninstall(s: Session, pack: ChannelPack, *, disable_channel: bool = False, actor: str = "admin") -> None:
@@ -417,6 +492,10 @@ def auto_air_evidence(item: MediaItem, ps, public_domain_collections: list[str])
             return True, f"in the '{sorted(pd)[0]}' collection, which the pack declares public domain"
         return False, "no public-domain or Creative Commons licence on the Archive item"
     if provider == "youtube":
+        from .catalogue import home_viewing_on
+
+        if home_viewing_on() and ps.playback_type == PlaybackType.YOUTUBE_STREAM:
+            return True, "home viewing: YouTube plays inside your home"
         if (item.restrictions or {}).get("youtube_license") != "creativeCommon":
             return False, "standard YouTube licence: needs your review"
         if ps.playback_type != PlaybackType.YOUTUBE_STREAM:
@@ -592,6 +671,8 @@ async def fill_pack(pack_id: int, force: bool = False) -> dict:
         pack = s.get(ChannelPack, pack_id)
         if pack is None or not pack.enabled or pack.channel is None:
             return {"skipped": "disabled"}
+        if pack.spec:
+            link_ads(s, pack, parse_spec(pack.spec), pack.channel)  # the ads pack may have been installed since
         hours = playable_hours(s, pack.channel)
         due = pack.last_fill_at is None or now - pack.last_fill_at >= (FULL_RECHECK if hours >= pack.target_hours else FILL_INTERVAL)
         if not force and not due:
@@ -618,7 +699,7 @@ async def fill_pack(pack_id: int, force: bool = False) -> dict:
         errors += res.errors
         with session_scope() as s:
             rule = s.get(DiscoveryRule, rid)
-            if rule is None or rule.provider != "archive" or res.errors:
+            if rule is None or rule.provider != "archive" or res.errors or (rule.params or {}).get("pinned"):
                 continue
             params = dict(rule.params or {})
             page = int(params.get("page") or 1)
@@ -633,8 +714,10 @@ async def fill_pack(pack_id: int, force: bool = False) -> dict:
         if pack is None:
             return {}
         if pack.channel is not None:
+            apply_pinned_trims(s, pack)
             maintain(s, pack.channel)
-        archive_rules = [r for r in rule_ids if (rr := s.get(DiscoveryRule, r)) is not None and rr.provider == "archive"]
+        archive_rules = [r for r in rule_ids if (rr := s.get(DiscoveryRule, r)) is not None and rr.provider == "archive"
+                         and not (rr.params or {}).get("pinned")]
         status = "error" if errors and not new else (
             "exhausted" if archive_rules and exhausted == len(archive_rules) and not new else "filling")
         pack.last_fill_status = status
@@ -692,7 +775,7 @@ async def reapply_waiting(pack_id: int, waiting: list[int] | None = None, revali
 
 
 async def reapply_all() -> int:
-    """Lab mode switched on: air what every auto-air pack has been holding back."""
+    """Lab mode or home viewing switched on: air what every auto-air pack has been holding back."""
     with session_scope() as s:
         ids = list(s.scalars(select(ChannelPack.id).where(ChannelPack.enabled.is_(True),
                                                           ChannelPack.policy == PackPolicy.AUTO_AIR)).all())
@@ -702,7 +785,7 @@ async def reapply_all() -> int:
             total += await reapply_waiting(pid, revalidate=False)
         except Exception:
             log.exception("pack %s: re-applying the policy failed", pid)
-    log.info("lab mode: %s waiting find(s) put on air", total)
+    log.info("packs: %s waiting find(s) put on air", total)
     return total
 
 
@@ -827,6 +910,27 @@ def _recheck_licences(s: Session, pack: ChannelPack, item_ids: list[int]) -> int
     return revoked
 
 
+def pinned_rule_ids(pack: ChannelPack) -> set[int]:
+    return {r.id for r in pack.rules if (r.params or {}).get("pinned")}
+
+
+def apply_pinned_trims(s: Session, pack: ChannelPack) -> int:
+    """Copy the pack's tape trims onto the channel's items (an admin's own
+    trims are kept)."""
+    tapes = [t for t in parse_spec(pack.spec).tapes if t.in_s or t.out_s] if pack.spec and pack.channel_id else []
+    done = 0
+    for t in tapes:
+        src = select(MediaSource.id).where(MediaSource.provider == t.provider,
+                                           (MediaSource.external_id == t.id) | (MediaSource.parent_external_id == t.id))
+        item_ids = select(MediaItem.id).where(MediaItem.source_id.in_(src))
+        for ci in s.scalars(select(ChannelItem).where(ChannelItem.channel_id == pack.channel_id,
+                                                      ChannelItem.media_item_id.in_(item_ids))).all():
+            if ci.in_s is None and ci.out_s is None:
+                ci.in_s, ci.out_s = t.in_s, t.out_s
+                done += 1
+    return done
+
+
 def _rotate(s: Session, pack: ChannelPack, now) -> dict:
     """Bring rested tapes back, then rest the most-aired share."""
     from .catalogue import assign_to_channel
@@ -855,8 +959,10 @@ def _rotate(s: Session, pack: ChannelPack, now) -> dict:
                    ScheduleEntry.start >= since, ScheduleEntry.start < now, ScheduleEntry.media_item_id.is_not(None))
             .group_by(ScheduleEntry.media_item_id)
         ).all())
+        pinned = pinned_rule_ids(pack)
         items = [ci for ci in s.scalars(select(ChannelItem).where(ChannelItem.channel_id == ch.id,
-                                                                    ChannelItem.role == ChannelRole.PROGRAMME)).all()]
+                                                                    ChannelItem.role == ChannelRole.PROGRAMME)).all()
+                 if not (ci.media_item and ci.media_item.source and ci.media_item.source.discovered_by_rule_id in pinned)]
         count = int(round(len(items) * pct / 100))
         hours = playable_hours(s, ch)
         floor = pack.target_hours * MIN_KEEP_SHARE
