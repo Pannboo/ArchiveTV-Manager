@@ -930,6 +930,7 @@ def extend(s: Session, ch: Channel, now: datetime | None = None, horizon: dateti
         e = to_entry(ch, sg, items, _ms_to_dt(begin), _ms_to_dt(sg.end_ms), lead)
         if e is not None:
             out.append(e)
+    out = apply_live_windows(s, ch, out, now)
     out = apply_signoff(ch, out)
     for e in out:
         s.add(e)
@@ -993,6 +994,118 @@ def apply_signoff(ch: Channel, entries: list[ScheduleEntry]) -> list[ScheduleEnt
                                   state={"card": "signoff", "back": back.strftime("%H:%M")}))
         entries = sorted(kept, key=lambda e: e.start)
     return entries
+
+
+DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+LIVE_DECIDE = timedelta(minutes=5)  # a window this close must be on air now to be kept
+
+
+def _window_days(w: dict) -> set[int]:
+    days = [str(d).lower()[:3] for d in (w.get("days") or [])]
+    return {DAYS.index(d) for d in days if d in DAYS} or set(range(7))
+
+
+def live_window_times(ch: Channel, start: datetime, end: datetime) -> list[tuple[datetime, datetime, dict]]:
+    """The channel's weekly live windows (UTC) overlapping [start, end), with
+    the window each came from. Times are local (``ATV_TIMEZONE``); a window
+    ending at or before its start runs past midnight."""
+    from .config import settings
+    from .scheduler import _to_utc_naive, to_local
+
+    out = []
+    for w in ch.live_windows or []:
+        if not isinstance(w, dict):
+            continue
+        a, b = _HM.match(str(w.get("start") or "")), _HM.match(str(w.get("end") or ""))
+        if not a or not b or w.get("start") == w.get("end") or not w.get("item_id"):
+            continue
+        days = _window_days(w)
+        day = to_local(start - timedelta(days=1)).date()
+        last = to_local(end).date()
+        while day <= last:
+            if day.weekday() in days:
+                base = datetime.combine(day, datetime.min.time(), tzinfo=settings.timezone)
+                ws, we = base.replace(hour=int(a[1]), minute=int(a[2])), base.replace(hour=int(b[1]), minute=int(b[2]))
+                if we <= ws:
+                    we += timedelta(days=1)
+                ws, we = _to_utc_naive(ws), _to_utc_naive(we)
+                if we > start and ws < end:
+                    out.append((ws, we, w))
+            day += timedelta(days=1)
+    return sorted(out, key=lambda x: x[0])
+
+
+def live_source(item: MediaItem | None, on_air: bool = False):
+    """The authorised live source of an approved live item, or None. With
+    ``on_air`` it must also be broadcasting now (healthy and eligible)."""
+    from .catalogue import source_is_iptv_ok, youtube_stream_allowed
+    from .enums import ReviewStatus, RightsStatus
+
+    if item is None or item.review_status != ReviewStatus.APPROVED:
+        return None
+    for ps in sorted(item.playback_sources, key=lambda p: (p.priority, p.id or 0)):
+        if not ps.live or ps.rights_status != RightsStatus.AUTHORISED or not youtube_stream_allowed(ps):
+            continue
+        if on_air and not source_is_iptv_ok(ps):
+            continue
+        return ps
+    return None
+
+
+def apply_live_windows(s: Session, ch: Channel, entries: list[ScheduleEntry], now: datetime | None = None) -> list[ScheduleEntry]:
+    """Hand the channel to a live stream during its weekly live windows.
+
+    Like the closedown: the live stream starts when the programme running
+    at the window's start ends, and runs until the first programme
+    starting at or after the window's end, so the lineup picks up at a
+    programme start; its clock keeps running underneath. Windows ahead are
+    planned (and listed in the guide); one that is starting or under way is
+    kept only while the stream is actually broadcasting, so a channel that
+    isn't live is skipped and the lineup carries on. Playback failover
+    (the stream fails, its source is marked offline, the schedule is
+    rebuilt) and the live check (``jobs.live_tick``) re-lay the window when
+    that changes."""
+    if not entries or not ch.live_windows:
+        return entries
+    now = now or utcnow()
+    for ws, we, w in live_window_times(ch, entries[0].start, entries[-1].end):
+        item = s.get(MediaItem, int(w["item_id"]))
+        ps = live_source(item, on_air=ws <= now + LIVE_DECIDE)
+        if ps is None:
+            continue
+        spanning = next((e for e in entries if e.start < ws < e.end), None)
+        if spanning is not None and spanning.kind == EntryKind.PROGRAMME:
+            cut = spanning.end
+        elif spanning is not None and spanning.start >= max(entries[0].start, now):
+            # A bump or card is on: go live where it starts, straight after the
+            # programme (its "next" would announce a programme that won't air).
+            cut = spanning.start
+        else:
+            cut = max(ws, entries[0].start)
+        resume = next((e.start for e in entries if e.kind == EntryKind.PROGRAMME and e.start >= we), None)
+        resume = resume or entries[-1].end
+        if resume <= cut or cut >= we:
+            continue
+        kept = [e for e in entries if e.end <= cut or e.start >= resume]
+        for e in entries:
+            if e.start < cut < e.end and e not in kept:
+                e.end = cut  # a break cut short by the live window
+                kept.append(e)
+        title = str(w.get("title") or "").strip()[:200] or item.title
+        kept.append(ScheduleEntry(channel_id=ch.id, start=cut, end=resume, kind=EntryKind.PROGRAMME, media_item_id=item.id,
+                                  playback_source_id=ps.id, title=title, description=item.description,
+                                  state={"live_window": True}))
+        entries = sorted(kept, key=lambda e: e.start)
+    return entries
+
+
+def windows_for_item(s: Session, item_id: int) -> list[Channel]:
+    """Lineup channels with a live window on this item."""
+    from .enums import ScheduleMode
+
+    chans = s.scalars(select(Channel).where(Channel.mode == ScheduleMode.LINEUP, Channel.enabled.is_(True),
+                                            Channel.live_windows.is_not(None))).all()
+    return [c for c in chans if any(isinstance(w, dict) and str(w.get("item_id")) == str(item_id) for w in c.live_windows or [])]
 
 
 def to_entry(ch: Channel, sg: Segment, items: dict[int, MediaItem], start: datetime, end: datetime,

@@ -241,12 +241,15 @@ async def import_url(body: ImportIn):
 @router.get("/catalogue")
 def catalogue(provider: str | None = None, status: str | None = None, q: str | None = None, eligibility: str | None = None,
               channel_id: int | None = None, page: int = 1, per_page: int = 50, sort: Literal["updated", "created", "title"] = "updated",
-              detail: bool = False):
-    """Search the catalogue (all statuses) — the review queue is status=PENDING_REVIEW."""
+              detail: bool = False, live: bool = False):
+    """Search the catalogue (all statuses) — the review queue is status=PENDING_REVIEW.
+    ``live=true`` lists only live streams (for live windows)."""
     per = max(1, min(per_page, 200))
     order = {"updated": MediaItem.updated_at.desc(), "created": MediaItem.created_at.desc(), "title": MediaItem.title}[sort]
     with session_scope() as s:
         stmt = _item_query(provider or None, status or None, q, eligibility or None, channel_id)
+        if live:
+            stmt = stmt.where(MediaItem.id.in_(select(PlaybackSource.media_item_id).where(PlaybackSource.live.is_(True))))
         total = s.scalar(select(func.count()).select_from(stmt.subquery()))
         rows = s.scalars(stmt.order_by(order).offset((max(page, 1) - 1) * per).limit(per)).all()
         return {"total": total, "page": page, "pages": max(1, -(-total // per)),

@@ -110,6 +110,10 @@ async def live_tick() -> None:
                     ChannelItem.media_item_id == ps.media_item_id, Channel.enabled.is_(True))).all()
                 for ch in chans:
                     regenerate(s, ch, actor="live")
+                from . import lineup
+
+                for ch in lineup.windows_for_item(s, ps.media_item_id):
+                    lineup.rematerialise(s, ch)  # a live window under way can now go live
 
 
 async def youtube_refresh_tick() -> None:

@@ -239,6 +239,8 @@ class Channel(Base):
     on_screen: Mapped[str] = mapped_column(String(16), default="off", server_default="off")
     # Nightly closedown: {"start": "02:00", "end": "06:00"} in the display timezone, or None.
     signoff: Mapped[dict | None] = mapped_column(JSON)
+    # Weekly live windows on a lineup channel: [{"days": ["fri"], "start": "20:00", "end": "23:00", "item_id": 7}]
+    live_windows: Mapped[list | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
     items: Mapped[list["ChannelItem"]] = relationship(

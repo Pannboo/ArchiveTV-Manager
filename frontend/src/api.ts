@@ -177,6 +177,7 @@ export interface Channel {
   ad_seconds: number;
   on_screen: "off" | "bug" | "bug_next";
   signoff: { start: string; end: string } | null;
+  live_windows: LiveWindow[];
   pack_id: number | null;
 }
 
@@ -312,3 +313,5 @@ export interface PacksResponse {
   youtube_available: boolean;
   ai: { backend: string; model: string | null };
 }
+
+export interface LiveWindow { days: string[]; start: string; end: string; item_id: number; title?: string }

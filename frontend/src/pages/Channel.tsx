@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { api, qs, type Bump, type ChannelDetail, type LineupInfo, type MediaSummary, type Paged, type Rule } from "../api";
+import { api, qs, type Bump, type ChannelDetail, type LineupInfo, type LiveWindow, type MediaSummary, type Paged, type Rule } from "../api";
 import { Act, Chip, Field, fmtDur, fmtTime, Loading, StatusChip, useLoad, useMeta } from "../ui";
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -71,7 +71,48 @@ export default function ChannelPage() {
 const EDITABLE = ["name", "tvg_id", "group_title", "logo_url", "mode", "seed", "repeat_avoid_count", "playback_format", "number",
   "fallback_item_id", "catchup_days", "description", "enabled", "idents_between", "filler_pad", "catchup_enabled", "rule_ids",
   "breaks_enabled", "break_seconds", "card_theme", "break_style", "bump_every_minutes", "series_run", "ads_channel_id",
-  "ad_seconds", "on_screen", "signoff"] as const;
+  "ad_seconds", "on_screen", "signoff", "live_windows"] as const;
+
+const WEEK = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+function LiveWindowsField({ value, tz, onChange }: { value: LiveWindow[]; tz: string; onChange: (v: LiveWindow[]) => void }) {
+  const lives = useLoad(() => api.get<{ items: { id: number; title: string; review_status: string }[] }>(
+    "/catalogue?live=true&status=APPROVED&per_page=100&sort=title"), []);
+  const items = lives.data?.items ?? [];
+  const set = (i: number, w: Partial<LiveWindow>) => onChange(value.map((x, j) => (j === i ? { ...x, ...w } : x)));
+  return (
+    <fieldset>
+      <legend>Live windows</legend>
+      <p className="hint">At these times the channel finishes the programme on air, switches to a live stream, and picks its running
+        order back up with the first programme after the window ends ({tz}). If the stream isn't broadcasting, the window is
+        skipped and the lineup carries on.</p>
+      {value.map((w, i) => (
+        <div key={i} className="fields" style={{ alignItems: "end", marginBottom: 8 }}>
+          <Field label="Live stream"><select value={w.item_id} onChange={(e) => set(i, { item_id: Number(e.target.value) })}>
+            {!items.some((x) => x.id === w.item_id) && <option value={w.item_id}>#{w.item_id}</option>}
+            {items.map((x) => <option key={x.id} value={x.id}>{x.title}</option>)}</select></Field>
+          <Field label="From"><input type="time" value={w.start} onChange={(e) => set(i, { start: e.target.value })} /></Field>
+          <Field label="Until"><input type="time" value={w.end} onChange={(e) => set(i, { end: e.target.value })} /></Field>
+          <Field label="Guide title (optional)"><input type="text" value={w.title ?? ""} onChange={(e) => set(i, { title: e.target.value })} /></Field>
+          <div className="checks" style={{ gridColumn: "1 / -1" }}>
+            {WEEK.map((d) => (
+              <label key={d} className="inline small"><input type="checkbox" checked={!w.days.length || w.days.includes(d)} onChange={(e) => {
+                const on = new Set(w.days.length ? w.days : WEEK);
+                if (e.target.checked) on.add(d); else on.delete(d);
+                set(i, { days: on.size === 7 ? [] : WEEK.filter((x) => on.has(x)) });
+              }} /> {d}</label>
+            ))}
+            <button type="button" className="ghost small" onClick={() => onChange(value.filter((_, j) => j !== i))}>Remove</button>
+          </div>
+        </div>
+      ))}
+      {items.length ? <button type="button" className="ghost" onClick={() => onChange([...value,
+        { days: ["fri"], start: "20:00", end: "23:00", item_id: items[0].id }])}>Add a live window</button>
+        : <p className="small muted">No approved live streams yet. Import a channel's /live address (for example
+          https://www.youtube.com/@channel/live) and approve it first.</p>}
+    </fieldset>
+  );
+}
 
 function SettingsForm({ c, onSaved }: { c: ChannelDetail; onSaved: () => void }) {
   const meta = useMeta();
@@ -187,6 +228,9 @@ function SettingsForm({ c, onSaved }: { c: ChannelDetail; onSaved: () => void })
         </div>}
       </fieldset>
 
+      {lineup && <LiveWindowsField value={f.live_windows ?? []} tz={meta.timezone}
+        onChange={(live_windows) => setF({ ...f, live_windows })} />}
+
       <fieldset>
         <legend>Discovery rules feeding this channel</legend>
         <p className="hint">Approved finds from these rules join the channel automatically.</p>
@@ -208,7 +252,7 @@ function SettingsForm({ c, onSaved }: { c: ChannelDetail; onSaved: () => void })
             enabled: f.enabled, idents_between: f.idents_between, filler_pad: f.filler_pad, catchup_enabled: f.catchup_enabled, rule_ids: f.rule_ids,
             breaks_enabled: f.breaks_enabled, break_seconds: f.break_seconds, card_theme: f.card_theme, break_style: f.break_style,
             bump_every_minutes: f.bump_every_minutes, series_run: f.series_run, ads_channel_id: f.ads_channel_id,
-            ad_seconds: f.ad_seconds, on_screen: f.on_screen, signoff: f.signoff ?? {},
+            ad_seconds: f.ad_seconds, on_screen: f.on_screen, signoff: f.signoff ?? {}, live_windows: f.live_windows ?? [],
           });
           onSaved();
         }} ok="Channel saved.">Save changes</Act>
