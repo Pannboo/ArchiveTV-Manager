@@ -91,6 +91,44 @@ def normalise_stem(name: str) -> str:
     return base.lower()
 
 
+_TRACK = re.compile(r"^\s*\d{1,3}\s*[-._)]?\s+")
+_TRAIL_YEAR = re.compile(r"[\s(\[]*\b((?:18|19|20)\d\d)\b[)\]]?\s*$")
+_GENERIC = re.compile(r"^(part|pt|episode|ep|reel|disc|disk|tape|side|chapter|track|video|clip|file)\b", re.I)
+
+
+def clean_file_title(name: str) -> str:
+    """A readable title from a file name: ``01_Congo_Jazz_1930.divx`` →
+    ``Congo Jazz (1930)``."""
+    base = name.rsplit("/", 1)[-1]
+    while "." in base and ("." + base.rsplit(".", 1)[1].lower()) in _STEM_EXTS:
+        base = base.rsplit(".", 1)[0]
+    base = re.sub(r"\.\d{3,4}$", "", base)  # ".360" resolution tails
+    base = _STEM_SUFFIX.sub("", base) or base
+    base = re.sub(r"\s*\[[0-9A-Fa-f]{6,}\]", "", base)  # release hashes
+    base = re.sub(r"[_]+", " ", base)
+    base = re.sub(r"\s+", " ", base).strip(" -.")
+    year = None
+    m = _TRAIL_YEAR.search(base)
+    if m and m.start() > 0:
+        year, base = m.group(1), base[: m.start()].strip(" -.,")
+    base = _TRACK.sub("", base) or base
+    if base and base[0].islower():
+        base = base[0].upper() + base[1:]
+    return f"{base} ({year})" if year else base
+
+
+def video_title(item_title: str, file: dict) -> str:
+    """Title for one video of a multi-video Archive item: the file's own
+    title when it has one, else its cleaned name; a generic name ("Part 2")
+    keeps the item title in front."""
+    own = str(file.get("title") or "").strip()
+    t = own or clean_file_title(file["name"])
+    words = re.findall(r"[A-Za-z]{2,}", t)
+    if len(words) < 2 or _GENERIC.match(t):
+        return f"{item_title} — {t}"
+    return t
+
+
 def group_key(name: str) -> str:
     """Loosest form of a file stem: encodings and punctuation ignored, so
     ``twinkle, twinkle`` and ``twinkle twinkle`` are the same video."""
@@ -324,8 +362,7 @@ def records_from_metadata(data: dict[str, Any]) -> list[MediaRecord]:
         stem = normalise_stem(primary["name"])
         title = item_title
         if multi:
-            ftitle = primary.get("title") or primary["name"].rsplit("/", 1)[-1].rsplit(".", 1)[0]
-            title = f"{item_title} — {ftitle}"
+            title = video_title(item_title, primary)
         m = _SXXEXX.search(primary["name"])
         records.append(
             MediaRecord(
