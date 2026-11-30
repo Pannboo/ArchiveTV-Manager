@@ -688,7 +688,8 @@ def ad_config(s: Session, ch: Channel) -> dict | None:
 
 
 def _signature(items: list[dict], block, bumps) -> str:
-    core = [(d["id"], d["duration"], d.get("in_s", 0), d.get("source_id")) for d in items]
+    # Titles count too: the closing "next" slide shows them (and its length follows them).
+    core = [(d["id"], d["duration"], d.get("in_s", 0), d.get("source_id"), d.get("title") or "") for d in items]
     return json.dumps([sorted(core), block, bumps], sort_keys=True, default=str)
 
 

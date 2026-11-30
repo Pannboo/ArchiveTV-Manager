@@ -27,6 +27,118 @@ _NON_ALNUM = re.compile(r"[^a-z0-9]+")
 _NOISE = re.compile(r"\b(full (episode|movie)|hd|sd|1080p|720p|480p|official|remastered|restored)\b")
 
 
+# ------------------------------------------------------------------ titles
+
+_UPLOAD_NOISE = (r"(?:full\s+(?:hd|episodes?|movies?|films?|cartoons?|shows?|length(?:\s+(?:movie|film))?)|complete\s+episodes?|"
+                 r"high\s+quality|hq|hd|uhd|4k|\d{3,4}p|official\s+video|public\s+domain|free\s+movies?)")
+_NOISE_BRACKET = re.compile(r"\s*[(\[]\s*" + _UPLOAD_NOISE + r"(?:\s*[/,|-]\s*" + _UPLOAD_NOISE + r")*\s*[)\]]", re.I)
+_NOISE_TAIL = re.compile(r"\s*(?:[-|–—:]\s*)?\b" + _UPLOAD_NOISE + r"\s*[!.]*\s*$", re.I)
+_TAIL_ARTICLE = re.compile(r"^(?P<body>.+?),\s*(?P<art>the|a|an|la|le|les|il|el|der|die|das|l')$", re.I)
+_TAIL_PARTS = re.compile(r"(?P<main>.*?)(?P<tail>(?:\s*[(\[][^()\[\]]*[)\]])*)$")
+_SMALL = {"a", "an", "and", "as", "at", "but", "by", "for", "from", "in", "into", "nor", "of", "on", "or", "the", "to", "vs", "with"}
+_ROMAN = re.compile(r"^(?=[ivxlc]+$)c{0,3}(xc|xl|l?x{0,3})(ix|iv|v?i{0,3})$", re.I)
+
+
+def _title_case(text: str) -> str:
+    """Title case for titles shouted in capitals; small words stay small
+    (except first), roman numerals and words with digits are kept."""
+    originals = text.split(" ")
+    words = text.lower().split(" ")
+    out = []
+    for i, w in enumerate(words):
+        core = w.strip("\"'([")
+        if _ROMAN.match(core) and len(core) > 1 and core not in ("mix", "mild", "dill", "civil", "lid"):
+            out.append(w.upper())
+        elif any(c.isdigit() for c in w):
+            out.append(originals[i])  # "S01E01", "1930s"
+        elif i and core in _SMALL and not out[-1].endswith(":") and not re.fullmatch(r"s\d+e\d+", out[-1], re.I):
+            out.append(w)
+        else:
+            lead = len(w) - len(w.lstrip("\"'(["))
+            out.append(w[:lead] + w[lead:lead + 1].upper() + w[lead + 1:])
+    return " ".join(out)
+
+
+def _front_article(segment: str) -> str:
+    """``Magnetic Telescope, The`` → ``The Magnetic Telescope`` (library-catalogue order undone)."""
+    m = _TAIL_ARTICLE.match(segment.strip())
+    if not m:
+        return segment
+    art, body = m.group("art"), m.group("body").strip()
+    art = art[0].upper() + art[1:].lower()
+    return f"{art}{body}" if art.endswith("'") else f"{art} {body}"
+
+
+def tidy_title(title: str | None, creator: str | None = None) -> str:
+    """A title fit for a guide and an on-screen card: catalogue-style
+    inverted articles fronted, upload noise ("[HD]", "Full Episode") and a
+    trailing "| Uploader" removed, underscores turned into spaces and titles
+    in capitals put in title case. Anything it can't improve is returned
+    as it came; it never returns an empty title."""
+    raw = (title or "").strip()
+    if not raw:
+        return raw
+    t = raw
+    if "_" in t and " " not in t:
+        t = re.sub(r"\s((?:18|19|20)\d\d)$", r" (\1)", t.replace("_", " ").strip())
+    t = re.sub(r"\s+", " ", t).strip()
+    if creator:
+        c = re.escape(creator.strip())
+        t = re.sub(r"\s*[|–—-]\s*" + c + r"\s*$", "", t, flags=re.I) if c else t
+    for _ in range(3):  # "Title (HD) - Full Episode [1080p]"
+        t2 = _NOISE_TAIL.sub("", _NOISE_BRACKET.sub("", t)).strip(" -|–—:")
+        if t2 == t or not t2:
+            break
+        t = t2
+    letters = [ch for w in t.split() if not any(c.isdigit() for c in w) for ch in w if ch.isalpha()]
+    if len(letters) >= 4 and all(ch.isupper() for ch in letters):
+        t = _title_case(t)
+    m = _TAIL_PARTS.match(t)
+    main, tail = m.group("main"), m.group("tail")
+    # Each part of "Series: Episode" or "Series - Episode" can be inverted.
+    parts = re.split(r"(:\s+|\s+[-–—]\s+)", main)
+    main = "".join(_front_article(p) if i % 2 == 0 else p for i, p in enumerate(parts))
+    t = (main.strip() + tail).strip()
+    if t and t[0].islower():
+        t = t[0].upper() + t[1:]
+    return t or raw
+
+
+TITLES_KEY = "_titles_tidied"
+TITLES_VERSION = "1"  # bump when tidy_title changes, so the catalogue is tidied again
+
+
+def tidy_catalogue_titles(s: Session, now=None) -> int:
+    """One-off pass over the catalogue with :func:`tidy_title` (items whose
+    metadata was edited by hand are left alone). Upcoming schedule entries
+    carrying the old title are renamed with them; lineup channels pick the
+    new titles up in their next version. Returns how many titles changed."""
+    from datetime import timedelta
+
+    from .models import AppSetting, ScheduleEntry
+
+    row = s.get(AppSetting, TITLES_KEY)
+    if row is not None and row.value == TITLES_VERSION:
+        return 0
+    now = (now or utcnow()) - timedelta(hours=1)
+    changed = 0
+    items = s.scalars(select(MediaItem).where(MediaItem.metadata_locked.is_not(True))).all()
+    for item in items:
+        new = tidy_title(item.title, item.source.creator if item.source else None)
+        if new == item.title:
+            continue
+        old, item.title, item.title_key = item.title, new, title_key(new)
+        for e in s.scalars(select(ScheduleEntry).where(ScheduleEntry.media_item_id == item.id, ScheduleEntry.end > now,
+                                                       ScheduleEntry.title == old)).all():
+            e.title = new
+        changed += 1
+    row = row or AppSetting(key=TITLES_KEY, value="")
+    row.value = TITLES_VERSION
+    s.add(row)
+    s.flush()
+    return changed
+
+
 _YEAR = re.compile(r"\b(18|19|20)\d\d\b")
 _STOP = {"a", "an", "the", "in", "and", "of", "starring", "featuring", "feat", "with"}
 _COLLECTION_SEP = " — "  # "<Archive item> — <file>" titles of multi-video items
@@ -321,8 +433,8 @@ def upsert_record(s: Session, rec: MediaRecord, rule: DiscoveryRule | None = Non
         item = MediaItem(source=src, review_status=ReviewStatus.DISCOVERED, title=rec.title)
         s.add(item)
     if created or not item.metadata_locked:
-        item.title = rec.title
-        item.title_key = title_key(rec.title)
+        item.title = tidy_title(rec.title, rec.creator)
+        item.title_key = title_key(item.title)
         item.description = rec.description
         item.publication_date = rec.publication_date
         item.duration = rec.duration

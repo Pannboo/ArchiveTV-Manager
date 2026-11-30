@@ -14,7 +14,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 from sqlalchemy import delete, or_, select, text
 
 from . import cache, logos, monitor, packs
-from .catalogue import IPTV_TYPES
+from .catalogue import IPTV_TYPES, tidy_catalogue_titles
 from .config import settings
 from .db import backup_database, engine, session_scope, utcnow
 from .discovery import due_rules, notify, refresh_stale, regroup_archive, regroup_due, run_rule
@@ -43,6 +43,9 @@ async def discovery_tick() -> None:
 
 def schedule_tick() -> None:
     with session_scope() as s:
+        n = tidy_catalogue_titles(s)  # one-off per TITLES_VERSION
+        if n:
+            log.info("tidied %d catalogue titles", n)
         for ch in s.scalars(select(Channel).where(Channel.enabled.is_(True))).all():
             if not ch.logo_file and logos.needs_generated(ch):
                 try:
